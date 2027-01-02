@@ -5,9 +5,21 @@ export interface ChangelogEntry {
   items: string[];
 }
 
-export const APP_VERSION: string = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.5.0";
+export const APP_VERSION: string = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "2.0.0";
 
 export const CHANGELOG: readonly ChangelogEntry[] = [
+  {
+    version: "2.0.0",
+    date: "2027-01-02",
+    headline: "結果頁直接切換公平／省時、捷運步行標示與高精度海岸線",
+    items: [
+      "結果頁摘要同步顯示「總車程」，3 位朋友以上可直接切換「公平／省時」重新比較，不用再退回編輯頁。",
+      "店家與集合點新增最近捷運站步行標示（1.5 公里內），搜尋空白時提供熱門捷運站快速選取。",
+      "Google 地圖改用官方導航連結（/maps/dir），機車模式自動帶入避開高速公路參數。",
+      "升級為高精度 OpenStreetMap 台灣本島海岸線，解決靠海道路標記被誤判為「不在台灣本島」的問題（離島仍維持排除）。",
+      "最佳化點擊與切換流暢度，並修復多人房間同步遺失汽機車切換、重複送出位置更新，以及「僅限 GPS」房間的檢查邊界。",
+    ],
+  },
   {
     version: "1.5.0",
     date: "2027-01-02",
