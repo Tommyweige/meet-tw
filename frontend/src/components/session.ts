@@ -1,7 +1,7 @@
 import type { Objective, TravelMode } from "../types/api";
 import type { RoomLocationMode } from "../rooms/protocol";
 import type { ShopCategoryId } from "./shopCategories";
-import { fixedCheckPoints, meetingCheckPoints, type Checks } from "./checks";
+import { fixedCheckPoints, meetingCheckPoints, type Checks, type PointCheck } from "./checks";
 import { isDestinationId, type Destination } from "./destination";
 import { MAX_FRIENDS, addFriend, friendPlaced, moveFriend, removeFriend, renameFriend, setFriendMode, type Friend } from "./friends";
 import { placeFriendName } from "./search";
@@ -193,11 +193,11 @@ export function initialSession<R>(): Session<R> {
  * Incoming room list, keeping this browser's own name and position.
  * The room program does not echo your own drag, so a broadcast can be older than the pin you are holding.
  */
-function applyRoomFriends(current: Friend[], incoming: Friend[], selfId: string): Friend[] {
-  const self = current.find((friend) => friend.id === selfId);
+function preserveSelfFriend(current: Friend[], incoming: Friend[], fromId: string, toId = fromId): Friend[] {
+  const self = current.find((friend) => friend.id === fromId);
   if (self === undefined) return incoming;
   return incoming.map((friend) =>
-    friend.id === selfId ? { ...friend, name: self.name, lng: self.lng, lat: self.lat } : friend,
+    friend.id === toId ? { ...friend, name: self.name, lng: self.lng, lat: self.lat } : friend,
   );
 }
 
@@ -212,7 +212,9 @@ function sameFriends(left: Friend[], right: Friend[]): boolean {
       friend.name === other.name &&
       friend.color === other.color &&
       friend.lng === other.lng &&
-      friend.lat === other.lat
+      friend.lat === other.lat &&
+      friendPlaced(friend) === friendPlaced(other) &&
+      (friend.mode ?? "car") === (other.mode ?? "car")
     );
   });
 }
@@ -258,6 +260,43 @@ function edited<R, T extends RunSlot<R>>(slot: T): T {
   return { ...invalidate(slot), stale: false, pending: null };
 }
 
+function canEditMeetingFriend<R>(state: Session<R>, id?: string): boolean {
+  return state.room.selfId === null || (id !== undefined && id === state.room.selfId);
+}
+
+function commitMeetingFriends<R>(
+  meeting: MeetingTab<R>,
+  friends: Friend[],
+  extra: Partial<MeetingTab<R>> = {},
+): MeetingTab<R> {
+  if (friends.filter(friendPlaced).length < 2) {
+    return {
+      ...invalidate(meeting),
+      ...extra,
+      friends,
+      stale: false,
+      pending: null,
+      previous: null,
+    };
+  }
+  return editMeeting(meeting, { ...extra, friends });
+}
+
+function reconcileChecks<R>(
+  tab: RunSlot<R>,
+  checks: Checks,
+  acceptEntry: (id: string, entry: PointCheck) => boolean,
+): Checks {
+  const next: Checks = {};
+  for (const [id, entry] of Object.entries(tab.checks)) {
+    if (acceptEntry(id, entry)) next[id] = entry;
+  }
+  for (const [id, entry] of Object.entries(checks)) {
+    if (acceptEntry(id, entry)) next[id] = entry;
+  }
+  return next;
+}
+
 function editMeeting<R>(meeting: MeetingTab<R>, fields: Partial<MeetingTab<R>>): MeetingTab<R> {
   return { ...edited(meeting), ...fields, previous: null };
 }
@@ -293,9 +332,12 @@ function insertFriend(friends: Friend[], index: number, friend: Friend): Friend[
   return [...friends.slice(0, at), friend, ...friends.slice(at)];
 }
 
-function pointIds<R>(s: Session<R>, tab: Mode): Set<string> {
-  if (tab === "meeting") return new Set(meetingCheckPoints(s.meeting.friends).map((p) => p.id));
-  return new Set(fixedCheckPoints(s.fixed.destination, s.fixed.friends).map((p) => p.id));
+function pointById<R>(s: Session<R>, tab: Mode): Map<string, { lng: number; lat: number }> {
+  const points =
+    tab === "meeting"
+      ? meetingCheckPoints(s.meeting.friends)
+      : fixedCheckPoints(s.fixed.destination, s.fixed.friends);
+  return new Map(points.map((point) => [point.id, point]));
 }
 
 function patch<R>(s: Session<R>, tab: Mode, fields: Partial<RunSlot<R>>): Session<R> {
@@ -318,9 +360,9 @@ export function sessionReducer<R>(s: Session<R>, a: SessionAction<R>): Session<R
     }
 
     case "addFriend": {
-      if (s.room.selfId !== null) {
+      if (!canEditMeetingFriend(s)) {
         const selfId = s.room.selfId;
-        if (!s.meeting.friends.some((friend) => friend.id === selfId)) return s;
+        if (selfId === null || !s.meeting.friends.some((friend) => friend.id === selfId)) return s;
         return {
           ...s,
           meeting: editMeeting(s.meeting, {
@@ -342,7 +384,7 @@ export function sessionReducer<R>(s: Session<R>, a: SessionAction<R>): Session<R
     }
 
     case "moveFriend": {
-      if (s.room.selfId !== null && a.id !== s.room.selfId) return s;
+      if (!canEditMeetingFriend(s, a.id)) return s;
       const friends = moveFriend(s.meeting.friends, a.id, a.lng, a.lat);
       const checks = { ...s.meeting.checks };
       delete checks[a.id];
@@ -379,27 +421,13 @@ export function sessionReducer<R>(s: Session<R>, a: SessionAction<R>): Session<R
     }
 
     case "removeFriend": {
-      if (a.tab === "meeting" && s.room.selfId !== null) return s;
+      if (a.tab === "meeting" && !canEditMeetingFriend(s)) return s;
       const picked = taken(s[a.tab].friends, a.id);
       if (picked === null) return s;
       const friends = removeFriend(s[a.tab].friends, a.id);
       const lastRemoved = { friend: picked.friend, index: picked.index };
       if (a.tab === "meeting") {
-        if (friends.filter(friendPlaced).length < 2) {
-          return {
-            ...s,
-            meeting: {
-              ...invalidate(s.meeting),
-              friends,
-              notice: null,
-              lastRemoved,
-              stale: false,
-              pending: null,
-              previous: null,
-            },
-          };
-        }
-        return { ...s, meeting: editMeeting(s.meeting, { friends, notice: null, lastRemoved }) };
+        return { ...s, meeting: commitMeetingFriends(s.meeting, friends, { notice: null, lastRemoved }) };
       }
       if (s.fixed.destination === null || friends.filter(friendPlaced).length === 0) {
         return {
@@ -411,25 +439,12 @@ export function sessionReducer<R>(s: Session<R>, a: SessionAction<R>): Session<R
     }
 
     case "undoRemove": {
-      if (a.tab === "meeting" && s.room.selfId !== null) return s;
+      if (a.tab === "meeting" && !canEditMeetingFriend(s)) return s;
       const last = s[a.tab].lastRemoved;
       if (last === null) return s;
       const friends = insertFriend(s[a.tab].friends, last.index, last.friend);
       if (a.tab === "meeting") {
-        if (friends.filter(friendPlaced).length < 2) {
-        return {
-          ...s,
-          meeting: {
-            ...invalidate(s.meeting),
-            friends,
-            lastRemoved: null,
-            stale: false,
-            pending: null,
-            previous: null,
-          },
-        };
-      }
-      return { ...s, meeting: editMeeting(s.meeting, { friends, lastRemoved: null }) };
+        return { ...s, meeting: commitMeetingFriends(s.meeting, friends, { lastRemoved: null }) };
       }
       return { ...s, fixed: editFixed(s.fixed, { friends, lastRemoved: null }) };
     }
@@ -441,7 +456,7 @@ export function sessionReducer<R>(s: Session<R>, a: SessionAction<R>): Session<R
     }
 
     case "renameFriend": {
-      if (a.tab === "meeting" && s.room.selfId !== null && a.id !== s.room.selfId) return s;
+      if (a.tab === "meeting" && !canEditMeetingFriend(s, a.id)) return s;
       if (a.tab === "meeting") {
         return {
           ...s,
@@ -455,7 +470,7 @@ export function sessionReducer<R>(s: Session<R>, a: SessionAction<R>): Session<R
     }
 
     case "setFriendMode": {
-      if (a.tab === "meeting" && s.room.selfId !== null && a.id !== s.room.selfId) return s;
+      if (a.tab === "meeting" && !canEditMeetingFriend(s, a.id)) return s;
       if (a.tab === "meeting") {
         const nextMeeting = edited(s.meeting);
         return {
@@ -499,7 +514,7 @@ export function sessionReducer<R>(s: Session<R>, a: SessionAction<R>): Session<R
     }
 
     case "loadDemo": {
-      if (s.room.selfId !== null) return s;
+      if (!canEditMeetingFriend(s)) return s;
       let friends: Friend[] = [];
       for (const f of a.friends) {
         const added = friendsAfterAdd(friends, f.lng, f.lat, f.name);
@@ -676,37 +691,19 @@ export function sessionReducer<R>(s: Session<R>, a: SessionAction<R>): Session<R
             locationMode: a.locationMode ?? s.room.locationMode,
           }
         : s.room;
-      const friends = applyRoomFriends(s.meeting.friends, a.friends, s.room.selfId);
+      const friends = preserveSelfFriend(s.meeting.friends, a.friends, s.room.selfId);
       if (sameFriends(friends, s.meeting.friends)) {
         // Only who is online or room policy changed: show it, keep the result fresh.
         if (sameOnline(friends, s.meeting.friends) && !roomMetaChanged) return s;
         return { ...s, room: nextRoom, meeting: { ...s.meeting, friends } };
       }
-      if (friends.filter(friendPlaced).length < 2) {
-        return {
-          ...s,
-          room: nextRoom,
-          meeting: {
-            ...invalidate(s.meeting),
-            friends,
-            lastRemoved: null,
-            stale: false,
-            pending: null,
-            previous: null,
-          },
-        };
-      }
-      return { ...s, room: nextRoom, meeting: editMeeting(s.meeting, { friends, lastRemoved: null }) };
+      return { ...s, room: nextRoom, meeting: commitMeetingFriends(s.meeting, friends, { lastRemoved: null }) };
     }
 
     case "roomReseated": {
       if (s.room.selfId === null) return s;
       const oldSelf = s.meeting.friends.find((friend) => friend.id === s.room.selfId);
-      const friends = a.friends.map((friend) =>
-        friend.id === a.selfId && oldSelf !== undefined
-          ? { ...friend, name: oldSelf.name, lng: oldSelf.lng, lat: oldSelf.lat }
-          : friend,
-      );
+      const friends = preserveSelfFriend(s.meeting.friends, a.friends, s.room.selfId, a.selfId);
       const moved = (() => {
         const self = friends.find((friend) => friend.id === a.selfId);
         return oldSelf === undefined || self === undefined || self.lng !== oldSelf.lng || self.lat !== oldSelf.lat;
@@ -737,36 +734,17 @@ export function sessionReducer<R>(s: Session<R>, a: SessionAction<R>): Session<R
 
     case "checkDone": {
       if (s[a.tab].checkToken !== a.token) return s;
-      const livePoints =
-        a.tab === "meeting"
-          ? meetingCheckPoints(s.meeting.friends)
-          : fixedCheckPoints(s.fixed.destination, s.fixed.friends);
-      const byId = new Map(livePoints.map((point) => [point.id, point]));
-      const checks: Checks = { ...s[a.tab].checks };
-      for (const [id, entry] of Object.entries(a.checks)) {
+      const byId = pointById(s, a.tab);
+      const checks = reconcileChecks(s[a.tab], a.checks, (id, entry) => {
         const live = byId.get(id);
-        if (live === undefined || live.lng !== entry.lng || live.lat !== entry.lat) continue;
-        checks[id] = entry;
-      }
-      for (const id of Object.keys(checks)) {
-        const live = byId.get(id);
-        const entry = checks[id];
-        if (live === undefined || entry === undefined || live.lng !== entry.lng || live.lat !== entry.lat) {
-          delete checks[id];
-        }
-      }
+        return live !== undefined && live.lng === entry.lng && live.lat === entry.lat;
+      });
       return patch(s, a.tab, { checks });
     }
 
     case "patchChecks": {
-      const merged: Checks = { ...s[a.tab].checks, ...a.checks };
-      const live = pointIds(s, a.tab);
-      const checks: Checks = {};
-      for (const id of Object.keys(merged)) {
-        if (!live.has(id)) continue;
-        const point = merged[id];
-        if (point !== undefined) checks[id] = point;
-      }
+      const live = pointById(s, a.tab);
+      const checks = reconcileChecks(s[a.tab], a.checks, (id) => live.has(id));
       return patch(s, a.tab, { checks });
     }
   }

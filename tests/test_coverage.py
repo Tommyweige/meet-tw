@@ -4,8 +4,19 @@ The bounding box is only a fast reject. Open sea inside that box, and Penghu,
 Kinmen, Matsu and the mainland, are outside the coastline.
 """
 
+import importlib.util
+from pathlib import Path
+
 import pytest
-from app.coverage import MAX_LAT, MAX_LNG, MIN_LAT, MIN_LNG, bbox_string, contains
+from app.coverage import (
+    MAX_LAT,
+    MAX_LNG,
+    MIN_LAT,
+    MIN_LNG,
+    bbox_string,
+    contains,
+    load_island_polygon,
+)
 from app.main import OFF_ISLAND_MESSAGE, app
 from fastapi.testclient import TestClient
 
@@ -18,6 +29,11 @@ INSIDE = [
     (122.0061, 25.0099),
     (121.5369, 25.2995),
     (120.8528, 21.9022),
+    (121.4105, 25.1825),  # 漁人碼頭
+    (120.5499, 24.3125),  # 高美濕地
+    (120.2645, 22.6248),  # 西子灣海岸
+    (121.6285, 24.0277),  # 七星潭邊
+    (121.8632, 24.5955),  # 蘇澳港邊
 ]
 # Ocean inside the old box, Penghu, Kinmen, Matsu, and the mainland.
 OUTSIDE = [
@@ -76,3 +92,33 @@ def test_snap_check_rejects_places_outside_taiwan_island(client, lng, lat):
     assert response.status_code == 422
     if MIN_LNG <= lng <= MAX_LNG and MIN_LAT <= lat <= MAX_LAT:
         assert OFF_ISLAND_MESSAGE in response.text
+
+
+def test_load_island_polygon_missing_file_explains_path_and_staging(tmp_path):
+    missing = tmp_path / "frontend" / "src" / "map" / "taiwanMainIsland.json"
+    with pytest.raises(FileNotFoundError) as exc_info:
+        load_island_polygon(missing)
+    message = str(exc_info.value)
+    assert str(missing) in message
+    assert "frontend/src/map/taiwanMainIsland.json" in message
+    assert "staging" in message.lower()
+
+
+def test_preprocess_osm_missing_coastline_returns_one_with_hint(tmp_path, monkeypatch, capsys):
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "preprocess_osm.py"
+    spec = importlib.util.spec_from_file_location("preprocess_osm", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    missing = tmp_path / "missing_taiwanMainIsland.json"
+    fake_pbf = tmp_path / "x.osm.pbf"
+    fake_pbf.write_bytes(b"fake")
+    monkeypatch.setattr(module, "COASTLINE_PATH", missing)
+
+    rc = module.main(["--pbf", str(fake_pbf), "--out", str(tmp_path / "out")])
+
+    assert rc == 1
+    stderr = capsys.readouterr().err
+    assert str(missing) in stderr
+    assert "frontend/src/map/taiwanMainIsland.json" in stderr

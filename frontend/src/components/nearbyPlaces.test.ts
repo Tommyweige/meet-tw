@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { NearbyPlace } from "../types/api";
-import { googleMapsPlaceUrl, placesNearestFirst } from "./nearbyPlaces";
+import { googleMapsDirectionsUrl, googleMapsPlaceUrl, placesNearestFirst } from "./nearbyPlaces";
 
 function place(partial: Partial<NearbyPlace> & Pick<NearbyPlace, "name" | "distance_m">): NearbyPlace {
   return {
@@ -82,5 +82,72 @@ describe("googleMapsPlaceUrl", () => {
     expect(
       googleMapsPlaceUrl({ name: "台北市信義區公所", county: "臺北市", district: "信義區", lat: 25.03, lon: 121.56, googlePlaceId: "ChIJ456" }),
     ).toBe(`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent("台北市信義區公所")}&query_place_id=ChIJ456`);
+  });
+});
+
+describe("googleMapsDirectionsUrl", () => {
+  it("builds a driving /maps/dir URL with exact coordinates by default", () => {
+    expect(
+      googleMapsDirectionsUrl({ name: "7-ELEVEN", county: "臺北市", district: "中正區", lat: 25.041, lon: 121.551 }),
+    ).toBe("https://www.google.com/maps/dir/?api=1&destination=25.041,121.551&travelmode=driving");
+  });
+
+  it("appends avoid=highways when avoidHighways is true and supports walking travelMode", () => {
+    expect(
+      googleMapsDirectionsUrl({ name: "紅鍋", lat: 25.04, lon: 121.55 }, { avoidHighways: true }),
+    ).toBe("https://www.google.com/maps/dir/?api=1&destination=25.04,121.55&travelmode=driving&avoid=highways");
+
+    expect(
+      googleMapsDirectionsUrl({ name: "紅鍋", lat: 25.04, lon: 121.55 }, { avoidHighways: false }),
+    ).toBe("https://www.google.com/maps/dir/?api=1&destination=25.04,121.55&travelmode=driving");
+
+    expect(
+      googleMapsDirectionsUrl({ name: "紅鍋", lat: 25.04, lon: 121.55 }, { travelMode: "walking" }),
+    ).toBe("https://www.google.com/maps/dir/?api=1&destination=25.04,121.55&travelmode=walking");
+  });
+
+  it("uses exact coordinates for unnamed road points and synthetic placeholders", () => {
+    for (const name of [undefined, null, "", "   ", "目的地", "我的位置"]) {
+      expect(googleMapsDirectionsUrl({ name, lat: 25.041, lon: 121.551, googlePlaceId: "ChIJ999" })).toBe(
+        "https://www.google.com/maps/dir/?api=1&destination=25.041,121.551&travelmode=driving",
+      );
+    }
+  });
+
+  it("uses destination_place_id only for verified googlePlaceId, never OSM place_id", () => {
+    const withOsmId = { name: "紅鍋", lat: 25.04, lon: 121.55, place_id: "node/12345" };
+    expect(googleMapsDirectionsUrl(withOsmId)).toBe(
+      "https://www.google.com/maps/dir/?api=1&destination=25.04,121.55&travelmode=driving",
+    );
+    expect(googleMapsDirectionsUrl(withOsmId)).not.toContain("destination_place_id");
+
+    expect(
+      googleMapsDirectionsUrl({
+        name: "紅鍋",
+        county: "臺北市",
+        district: "信義區",
+        lat: 25.04,
+        lon: 121.55,
+        googlePlaceId: "ChIJ123",
+      }),
+    ).toBe(
+      `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent("紅鍋 臺北市信義區")}&destination_place_id=ChIJ123&travelmode=driving`,
+    );
+
+    expect(
+      googleMapsDirectionsUrl(
+        {
+          name: "台北市信義區公所",
+          county: "臺北市",
+          district: "信義區",
+          lat: 25.03,
+          lon: 121.56,
+          googlePlaceId: "ChIJ456",
+        },
+        { avoidHighways: true },
+      ),
+    ).toBe(
+      `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent("台北市信義區公所")}&destination_place_id=ChIJ456&travelmode=driving&avoid=highways`,
+    );
   });
 });

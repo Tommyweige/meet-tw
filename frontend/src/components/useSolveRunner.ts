@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type Dispatch, type MutableRe
 import { Player } from "../animation/player";
 import { getApi, type Api } from "../api/client";
 import { ApiError, runErrorMessage, solveFailureMessage } from "../api/errors";
+import { classifyFunnelMode, trackFunnelEvent } from "../api/metrics";
 import { destinationName, toFixedSolveRequest } from "./destination";
 import { friendPlaced, toFriendInputs } from "./friends";
 import { effectiveMeetingObjective } from "./objective";
@@ -42,6 +43,7 @@ export interface SolveRunner {
   solveWaitSeconds: number;
   prepareProgress: number | null;
   showSolveRetry: boolean;
+  isNoShop: boolean;
   slowNote: boolean;
   animationLoading: number | null;
   animationError: string | null;
@@ -111,6 +113,7 @@ export function useSolveRunner({
   const [solvePhase, setSolvePhase] = useState<SolvePhase>("idle");
   const [prepareProgress, setPrepareProgress] = useState<number | null>(null);
   const [showSolveRetry, setShowSolveRetry] = useState(false);
+  const [noShopTabs, setNoShopTabs] = useState<Record<Mode, boolean>>({ meeting: false, fixed: false });
 
   const [animationLoadingState, setAnimationLoadingState] = useState<{
     tab: Mode;
@@ -171,6 +174,7 @@ export function useSolveRunner({
       latestRunRef.current[tab] = token;
       pendingReadyRunRef.current[tab] = null;
       setSlowNote(false);
+      setNoShopTabs((prev) => (prev[tab] ? { ...prev, [tab]: false } : prev));
       setAnimationErrorState((prev) => (prev && prev.tab === tab ? null : prev));
       dispatch({ type: "runStarted", tab, token });
       onComputeStartedRef.current();
@@ -196,10 +200,16 @@ export function useSolveRunner({
         const res = await api.solve(req, { signal: controller.signal });
         if (res.status !== "ok") {
           if (superseded(tab, token)) return;
+          setNoShopTabs((prev) => ({ ...prev, [tab]: res.status === "no_shop" }));
           dispatch({ type: "runFailed", tab, token, error: solveFailureMessage(res) });
           return;
         }
         if (superseded(tab, token)) return;
+        trackFunnelEvent({
+          event: "solve_ok",
+          mode: classifyFunnelMode(req.friends.map((f) => f.mode)),
+          room: tab === "meeting" && sessionRef.current.room.selfId !== null,
+        });
         const run = resultOnlyRun(res, endLabel);
         pendingReadyRunRef.current[tab] = run;
         dispatch({ type: "runSucceeded", tab, token, run });
@@ -231,7 +241,7 @@ export function useSolveRunner({
         dispatch({ type: "runSettled", tab, token });
       }
     },
-    [beginRun, dispatch, resultOnlyRun, superseded],
+    [beginRun, dispatch, resultOnlyRun, sessionRef, superseded],
   );
 
   const solveMeeting = useCallback(
@@ -386,6 +396,7 @@ export function useSolveRunner({
     solveWaitSeconds: waitSeconds,
     prepareProgress,
     showSolveRetry,
+    isNoShop: noShopTabs[session.mode] && session[session.mode].error !== null,
     slowNote,
     animationLoading,
     animationError,

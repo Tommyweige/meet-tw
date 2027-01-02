@@ -161,11 +161,16 @@ describe("selectedShop", () => {
 });
 
 describe("shopShareText", () => {
-  it("names the shop, each friend's road distance, and an exact-coordinate Google Maps link", () => {
-    expect(shopShareText(HOTPOT)).toBe(
-      "紅鍋（火鍋，臺北市 信義區）\nA 約 2 分鐘（1.00 公里）、B 約 3 分鐘（2.00 公里）\nhttps://www.google.com/maps/search/?api=1&query=25.04,121.55",
+  it("names the shop, each friend's road distance, and separate navigate and info Google Maps links", () => {
+    const text = shopShareText(HOTPOT);
+    expect(text).toBe(
+      "紅鍋（火鍋，臺北市 信義區）\n" +
+        "A 約 2 分鐘（1.00 公里）、B 約 3 分鐘（2.00 公里）\n" +
+        "導航：https://www.google.com/maps/dir/?api=1&destination=25.04,121.55&travelmode=driving\n" +
+        "店家資訊：https://www.google.com/maps/search/?api=1&query=25.04,121.55",
     );
-    expect(shopShareText(HOTPOT)).not.toContain("query_place_id");
+    expect(text).not.toContain("query_place_id");
+    expect(text).not.toContain("destination_place_id");
   });
 
   it("prefers real leg duration_s over distance-based estimate when present", () => {
@@ -177,7 +182,19 @@ describe("shopShareText", () => {
       ],
     };
     expect(shopShareText(shopWithDuration)).toBe(
-      "紅鍋（火鍋，臺北市 信義區）\nA 約 10 分鐘（1.00 公里）、B 約 20 分鐘（2.00 公里）\nhttps://www.google.com/maps/search/?api=1&query=25.04,121.55",
+      "紅鍋（火鍋，臺北市 信義區）\n" +
+        "A 約 10 分鐘（1.00 公里）、B 約 20 分鐘（2.00 公里）\n" +
+        "導航：https://www.google.com/maps/dir/?api=1&destination=25.04,121.55&travelmode=driving\n" +
+        "店家資訊：https://www.google.com/maps/search/?api=1&query=25.04,121.55",
+    );
+  });
+
+  it("adds avoid=highways for scooter directions and includes place_id when verified", () => {
+    expect(shopShareText(HOTPOT, "ChIJ123", { avoidHighways: true })).toBe(
+      "紅鍋（火鍋，臺北市 信義區）\n" +
+        "A 約 2 分鐘（1.00 公里）、B 約 3 分鐘（2.00 公里）\n" +
+        `導航：https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent("紅鍋 臺北市信義區")}&destination_place_id=ChIJ123&travelmode=driving&avoid=highways\n` +
+        `店家資訊：https://www.google.com/maps/search/?api=1&query=${encodeURIComponent("紅鍋 臺北市信義區")}&query_place_id=ChIJ123`,
     );
   });
 });

@@ -297,7 +297,7 @@ def test_solve_says_when_no_shop_matches(client):
     req["categories"] = ["yakiniku"]
     assert client.post("/api/meeting/solve", json=req).json() == {
         "status": "no_shop",
-        "message": "這幾類沒有大家都開得到的店",
+        "message": "這幾類沒有大家都到得了的店",
     }
 
 
@@ -341,7 +341,7 @@ def test_friend_on_island_is_unreachable(client):
     assert body == {
         "status": "unreachable",
         "friend_ids": ["f_isl"],
-        "message": "「島民」所在位置無法開車到達其他人",
+        "message": "「島民」所在位置無法到達其他人",
     }
 
 
@@ -651,7 +651,7 @@ def test_route_to_island_is_unreachable(client):
     assert body == {
         "status": "unreachable",
         "friend_ids": ["target"],
-        "message": "從起點無法開車到達終點",
+        "message": "從起點無法到達終點",
     }
 
 
@@ -787,7 +787,7 @@ def test_friends_on_different_islands_are_unreachable_after_one_region(counting_
     assert body == {
         "status": "unreachable",
         "friend_ids": ["f_isl"],
-        "message": "「島民」所在位置無法開車到達其他人",
+        "message": "「島民」所在位置無法到達其他人",
     }
     assert calls["regions"] == 1
     assert calls["solve"] <= 1
@@ -807,7 +807,7 @@ def test_route_across_islands_is_unreachable_after_one_region(counting_service):
     assert body == {
         "status": "unreachable",
         "friend_ids": ["target"],
-        "message": "從起點無法開車到達終點",
+        "message": "從起點無法到達終點",
     }
     assert calls["regions"] == 1
     assert calls["search"] <= 1
@@ -1013,14 +1013,14 @@ def test_fixed_destination_friend_on_island_is_unreachable(client):
     assert body == {
         "status": "unreachable",
         "friend_ids": ["f_isl"],
-        "message": "「島民」所在位置無法開車到達目的地",
+        "message": "「島民」所在位置無法到達目的地",
     }
 
     on_island = client.post("/api/meeting/solve", json=_fixed(THREE[:2], (121.031, 25.0001)))
     assert on_island.json() == {
         "status": "unreachable",
         "friend_ids": ["f_1", "f_2"],
-        "message": "「A、B」所在位置無法開車到達目的地",
+        "message": "「A、B」所在位置無法到達目的地",
     }
 
 
@@ -1349,33 +1349,36 @@ def test_rate_limited_solve_and_dijkstra_do_not_acquire_solve_slot(client, monke
             pass
 
     spy_slots = _SpySlots()
-    monkeypatch.setattr(app.state, "solve_slots", spy_slots)
+    prev_slots = app.state.solve_slots
+    app.state.solve_slots = spy_slots
+    try:
+        solve_allow_calls = 0
+        orig_solve_allow = app.state.solve_limiter.allow
 
-    solve_allow_calls = 0
-    orig_solve_allow = app.state.solve_limiter.allow
+        def counting_solve_allow(ip):
+            nonlocal solve_allow_calls
+            solve_allow_calls += 1
+            return orig_solve_allow(ip)
 
-    def counting_solve_allow(ip):
-        nonlocal solve_allow_calls
-        solve_allow_calls += 1
-        return orig_solve_allow(ip)
+        monkeypatch.setattr(app.state.solve_limiter, "allow", counting_solve_allow)
+        monkeypatch.setattr(app.state.solve_limiter, "limit", 0)
+        monkeypatch.setattr(app.state.dijkstra_limiter, "limit", 0)
 
-    monkeypatch.setattr(app.state.solve_limiter, "allow", counting_solve_allow)
-    monkeypatch.setattr(app.state.solve_limiter, "limit", 0)
-    monkeypatch.setattr(app.state.dijkstra_limiter, "limit", 0)
+        r_solve = client.post("/api/meeting/solve", json=_request(THREE))
+        assert r_solve.status_code == 429
+        assert r_solve.json()["detail"] == "操作太頻繁，請稍候幾秒再試"
+        assert solve_allow_calls == 1
+        assert spy_slots.acquire_calls == 0
 
-    r_solve = client.post("/api/meeting/solve", json=_request(THREE))
-    assert r_solve.status_code == 429
-    assert r_solve.json()["detail"] == "操作太頻繁，請稍候幾秒再試"
-    assert solve_allow_calls == 1
-    assert spy_slots.acquire_calls == 0
-
-    r_dijk = client.post(
-        "/api/algorithm/dijkstra",
-        json={
-            "source": {"lat": 25.0, "lng": 121.5},
-            "target": {"lat": 25.01, "lng": 121.51},
-        },
-    )
-    assert r_dijk.status_code == 429
-    assert r_dijk.json()["detail"] == "操作太頻繁，請稍候幾秒再試"
-    assert spy_slots.acquire_calls == 0
+        r_dijk = client.post(
+            "/api/algorithm/dijkstra",
+            json={
+                "source": {"lat": 25.0, "lng": 121.5},
+                "target": {"lat": 25.01, "lng": 121.51},
+            },
+        )
+        assert r_dijk.status_code == 429
+        assert r_dijk.json()["detail"] == "操作太頻繁，請稍候幾秒再試"
+        assert spy_slots.acquire_calls == 0
+    finally:
+        app.state.solve_slots = prev_slots

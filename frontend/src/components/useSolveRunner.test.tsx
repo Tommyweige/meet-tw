@@ -392,4 +392,43 @@ describe("useSolveRunner", () => {
     });
     expect(result.current.runner.animationError).toBeNull();
   });
+
+  it("sets isNoShop only for the active tab on a no_shop response and clears it on retry or non-no_shop failure", async () => {
+    const solve = vi
+      .fn()
+      .mockResolvedValueOnce({ status: "no_shop", message: "這幾類沒有大家都到得了的店" })
+      .mockResolvedValueOnce({ status: "unreachable", message: "無法到達" })
+      .mockResolvedValueOnce(makeSolveOk("after-noshop"));
+    vi.spyOn(client, "getApi").mockResolvedValue({ solve } as unknown as Api);
+
+    const { result } = setupRunner({ init: seedMeetingFriends });
+
+    await act(async () => {
+      await result.current.runner.solveMeeting();
+    });
+    expect(result.current.runner.isNoShop).toBe(true);
+
+    // Switching tabs hides the other tab's no_shop state.
+    act(() => {
+      result.current.dispatch({ type: "setMode", mode: "fixed" });
+    });
+    expect(result.current.runner.isNoShop).toBe(false);
+
+    act(() => {
+      result.current.dispatch({ type: "setMode", mode: "meeting" });
+    });
+    expect(result.current.runner.isNoShop).toBe(true);
+
+    // Non-no_shop failure clears isNoShop.
+    await act(async () => {
+      await result.current.runner.solveMeeting();
+    });
+    expect(result.current.runner.isNoShop).toBe(false);
+
+    // Success leaves isNoShop false.
+    await act(async () => {
+      await result.current.runner.solveMeeting();
+    });
+    expect(result.current.runner.isNoShop).toBe(false);
+  });
 });

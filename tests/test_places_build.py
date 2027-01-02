@@ -391,9 +391,9 @@ def test_empty_query_falls_back_to_nearest_attractions_when_viewbox_is_empty():
 def test_prefix_match_outranks_a_closer_substring_match():
     places = _suggestion_table(
         [
-            ("小星巴克", "餐廳", 121.01, 25.0),
-            ("星巴克信義", "餐廳", 121.08, 25.0),
-            ("其他", "景點", 121.001, 25.0),
+            ("小星巴克", "餐廳", 121.21, 25.0),
+            ("星巴克信義", "餐廳", 121.28, 25.0),
+            ("其他", "景點", 121.201, 25.0),
         ]
     )
 
@@ -403,8 +403,8 @@ def test_prefix_match_outranks_a_closer_substring_match():
 def test_attraction_outranks_other_categories_at_the_same_prefix_state():
     places = _suggestion_table(
         [
-            ("星巴克", "餐廳", 121.01, 25.0),
-            ("星空", "景點", 121.08, 25.0),
+            ("星巴克", "餐廳", 121.21, 25.0),
+            ("星空", "景點", 121.28, 25.0),
         ]
     )
 
@@ -414,8 +414,8 @@ def test_attraction_outranks_other_categories_at_the_same_prefix_state():
 def test_name_matching_is_case_insensitive():
     places = _suggestion_table(
         [
-            ("7-Eleven", "便利商店", 121.02, 25.0),
-            ("全家", "便利商店", 121.01, 25.0),
+            ("7-Eleven", "便利商店", 121.22, 25.0),
+            ("全家", "便利商店", 121.21, 25.0),
         ]
     )
 
@@ -428,8 +428,8 @@ def test_name_matching_is_case_insensitive():
 def test_query_whitespace_is_normalized():
     places = _suggestion_table(
         [
-            ("台北 101", "景點", 121.02, 25.0),
-            ("台北101", "景點", 121.01, 25.0),
+            ("台北 101", "景點", 121.22, 25.0),
+            ("台北101", "景點", 121.21, 25.0),
         ]
     )
 
@@ -461,11 +461,11 @@ def test_the_same_place_mapped_twice_is_suggested_once():
 def test_simplified_input_finds_the_traditional_place():
     places = _suggestion_table(
         [
-            ("臺北車站", "景點", 121.02, 25.0),
-            ("捷運市政府", "景點", 121.03, 25.0),
-            ("國父紀念館", "景點", 121.04, 25.0),
-            ("鐘樓", "景點", 121.05, 25.0),
-            ("高雄車站", "景點", 121.01, 25.0),
+            ("臺北車站", "景點", 121.22, 25.0),
+            ("捷運市政府", "景點", 121.23, 25.0),
+            ("國父紀念館", "景點", 121.24, 25.0),
+            ("鐘樓", "景點", 121.25, 25.0),
+            ("高雄車站", "景點", 121.21, 25.0),
         ]
     )
 
@@ -479,9 +479,9 @@ def test_simplified_input_finds_the_traditional_place():
 def test_traditional_input_matches_both_tai_spellings():
     places = _suggestion_table(
         [
-            ("台北101", "景點", 121.01, 25.0),
-            ("臺北車站", "景點", 121.04, 25.0),
-            ("捷運台北站", "景點", 121.08, 25.0),
+            ("台北101", "景點", 121.21, 25.0),
+            ("臺北車站", "景點", 121.24, 25.0),
+            ("捷運台北站", "景點", 121.28, 25.0),
         ]
     )
 
@@ -495,10 +495,10 @@ def test_traditional_input_matches_both_tai_spellings():
 def test_mainland_place_words_find_the_taiwan_name():
     places = _suggestion_table(
         [
-            ("交流道", "景點", 121.01, 25.0),
-            ("公車站", "景點", 121.02, 25.0),
-            ("計程車招呼站", "景點", 121.03, 25.0),
-            ("幸福社區", "景點", 121.04, 25.0),
+            ("交流道", "景點", 121.21, 25.0),
+            ("公車站", "景點", 121.22, 25.0),
+            ("計程車招呼站", "景點", 121.23, 25.0),
+            ("幸福社區", "景點", 121.24, 25.0),
         ]
     )
 
@@ -512,8 +512,8 @@ def test_mainland_place_words_find_the_taiwan_name():
 def test_simplified_prefix_outranks_a_closer_substring():
     places = _suggestion_table(
         [
-            ("小臺北", "餐廳", 121.01, 25.0),
-            ("臺北車站", "餐廳", 121.08, 25.0),
+            ("小臺北", "餐廳", 121.21, 25.0),
+            ("臺北車站", "餐廳", 121.28, 25.0),
         ]
     )
 

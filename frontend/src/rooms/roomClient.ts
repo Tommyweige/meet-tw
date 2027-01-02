@@ -12,6 +12,7 @@ import {
   roomSocketUrl,
   type RoomHello,
   type RoomLocationMode,
+  type ServerMessage,
 } from "./protocol";
 import {
   isMissingRoomError,
@@ -75,6 +76,22 @@ export interface RoomUrlSync {
   shareUrl(code: string): string | null;
 }
 
+/** Seam for scheduling room timers: global timers in production, in-memory fake in tests. */
+export interface RoomTimerAdapter {
+  setTimeout(fn: () => void, ms: number): ReturnType<typeof setTimeout>;
+  clearTimeout(timer: ReturnType<typeof setTimeout>): void;
+  setInterval(fn: () => void, ms: number): ReturnType<typeof setInterval>;
+  clearInterval(timer: ReturnType<typeof setInterval>): void;
+}
+
+interface BeginAttempt {
+  readonly generation: number;
+  readonly resuming: boolean;
+  failed: boolean;
+  leftOnPurpose: boolean;
+  answered: boolean;
+}
+
 export interface RoomClientSnapshot {
   code: string | null;
   selfId: string | null;
@@ -108,6 +125,7 @@ export interface RoomClientOptions<R> {
   forgetSolve?: (code: string) => void;
   copyText?: (url: string) => Promise<boolean>;
   now?: () => number;
+  timers?: RoomTimerAdapter;
 }
 
 const DEFAULT_TAB_STORAGE: RoomTabStorage = {
@@ -134,8 +152,15 @@ const DEFAULT_URL_SYNC: RoomUrlSync = {
   shareUrl: (code) => (typeof window === "undefined" ? null : roomShareUrl(window.location.origin, code)),
 };
 
+const DEFAULT_TIMERS: RoomTimerAdapter = {
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (timer) => clearTimeout(timer),
+  setInterval: (fn, ms) => setInterval(fn, ms),
+  clearInterval: (timer) => clearInterval(timer),
+};
+
 /**
- * Framework-free room session controller behind a single `RoomSocketAdapter` seam.
+ * Framework-free room session controller behind RoomSocketAdapter and RoomTimerAdapter seams.
  * Owns socket lifecycle, reconnect backoff, liveness/ping/timeout, seat storage,
  * BroadcastChannel tab takeover coordination, and room state transitions.
  */
@@ -149,6 +174,7 @@ export class RoomClient<R> {
   private readonly forgetSolve: (code: string) => void;
   private readonly copyText: (url: string) => Promise<boolean>;
   private readonly now: () => number;
+  private readonly timers: RoomTimerAdapter;
   private readonly pathFromUrl: RoomPathCode;
   private readonly pathCode: string | null;
 
@@ -201,6 +227,7 @@ export class RoomClient<R> {
     this.forgetSolve = options.forgetSolve ?? forgetRoomSolve;
     this.copyText = options.copyText ?? copyToClipboard;
     this.now = options.now ?? (() => Date.now());
+    this.timers = options.timers ?? DEFAULT_TIMERS;
     this.snapshotCache = this.buildSnapshot();
   }
 
@@ -365,8 +392,7 @@ export class RoomClient<R> {
   readonly copy = (url: string): Promise<boolean> => this.copyText(url);
 
   readonly moveIfSelf = (id: string, lng: number, lat: number): void => {
-    if (this.selfId === null || id !== this.selfId) return;
-    this.conn?.move(lng, lat);
+    this.withSelf(id, (conn) => conn?.move(lng, lat));
   };
 
   readonly commitSelfPosition = (lng: number, lat: number): void => {
@@ -376,21 +402,21 @@ export class RoomClient<R> {
   };
 
   readonly renameIfSelf = (id: string, name: string): void => {
-    if (this.selfId === null || id !== this.selfId) return;
-    // A rejoin on a new seat (or after a restart) sends this name, so it must not fall back to 朋友A.
-    const tab = this.tabStorage.load();
-    if (tab !== null) this.tabStorage.save({ ...tab, name });
-    this.conn?.rename(name);
+    this.withSelf(id, (conn) => {
+      // A rejoin on a new seat (or after a restart) sends this name, so it must not fall back to 朋友A.
+      const tab = this.tabStorage.load();
+      if (tab !== null) this.tabStorage.save({ ...tab, name });
+      conn?.rename(name);
+    });
   };
 
   readonly setModeIfSelf = (id: string, mode: TravelMode): void => {
-    if (this.selfId === null || id !== this.selfId) return;
-    this.conn?.setTravelMode(mode);
+    this.withSelf(id, (conn) => conn?.setTravelMode(mode));
   };
 
   handleOnline(): void {
     if (this.retryTimer === null) return;
-    clearTimeout(this.retryTimer);
+    this.timers.clearTimeout(this.retryTimer);
     this.attemptResume();
   }
 
@@ -404,14 +430,14 @@ export class RoomClient<R> {
   handleVisibilityChange(state: "visible" | "hidden"): void {
     if (state === "hidden") return;
     if (this.retryTimer !== null) {
-      clearTimeout(this.retryTimer);
+      this.timers.clearTimeout(this.retryTimer);
       this.attemptResume();
     }
     if (this.selfId !== null && this.conn !== null) {
       const asked = this.now();
       this.conn.ping();
-      if (this.probeTimer !== null) clearTimeout(this.probeTimer);
-      this.probeTimer = setTimeout(() => {
+      if (this.probeTimer !== null) this.timers.clearTimeout(this.probeTimer);
+      this.probeTimer = this.timers.setTimeout(() => {
         this.probeTimer = null;
         const late = this.now() - asked > 8000 + LATE_TIMER_MS;
         if (!late && this.lastAlive < asked) this.conn?.close();
@@ -452,9 +478,15 @@ export class RoomClient<R> {
     for (const listener of this.listeners) listener();
   }
 
-  private setError(message: string): void {
+  private withSelf(id: string, fn: (conn: RoomConnection | null) => void): void {
+    if (this.selfId === null || id !== this.selfId) return;
+    fn(this.conn);
+  }
+
+  private setError(message: string, onBeforeEmit?: () => void): void {
     const wasExpired = this.error !== null && isMissingRoomError(this.error);
     this.error = message;
+    onBeforeEmit?.();
     this.emitChange();
     if (!wasExpired && isMissingRoomError(message)) {
       this.onOpenChange?.(false);
@@ -462,8 +494,8 @@ export class RoomClient<R> {
   }
 
   private clearTimers(): void {
-    if (this.retryTimer !== null) clearTimeout(this.retryTimer);
-    if (this.attemptTimer !== null) clearTimeout(this.attemptTimer);
+    if (this.retryTimer !== null) this.timers.clearTimeout(this.retryTimer);
+    if (this.attemptTimer !== null) this.timers.clearTimeout(this.attemptTimer);
     this.retryTimer = null;
     this.attemptTimer = null;
   }
@@ -491,7 +523,7 @@ export class RoomClient<R> {
       if (this.now() - this.lastAlive > ROOM_SILENT_MS) conn.close();
       else conn.ping();
     };
-    this.pingTimer = setInterval(() => {
+    this.pingTimer = this.timers.setInterval(() => {
       const late = this.now() - due > LATE_TIMER_MS;
       due = this.now() + ROOM_PING_MS;
       if (late) {
@@ -505,8 +537,8 @@ export class RoomClient<R> {
   }
 
   private stopLiveness(): void {
-    if (this.pingTimer !== null) clearInterval(this.pingTimer);
-    if (this.probeTimer !== null) clearTimeout(this.probeTimer);
+    if (this.pingTimer !== null) this.timers.clearInterval(this.pingTimer);
+    if (this.probeTimer !== null) this.timers.clearTimeout(this.probeTimer);
     this.pingTimer = null;
     this.probeTimer = null;
     this.livenessSelfId = null;
@@ -585,7 +617,13 @@ export class RoomClient<R> {
   }
 
   private begin(hello: (conn: RoomConnection) => void, resuming = false): void {
-    const current = ++this.generation;
+    const attempt: BeginAttempt = {
+      generation: ++this.generation,
+      resuming,
+      failed: false,
+      leftOnPurpose: false,
+      answered: false,
+    };
     this.clearTimers();
     if (!resuming) {
       this.retryIndex = null;
@@ -603,156 +641,164 @@ export class RoomClient<R> {
         return;
       }
       this.connecting = false;
-      this.error = ROOM_SERVER_DOWN;
-      this.emitChange();
+      this.setError(ROOM_SERVER_DOWN);
       return;
     }
-    let failed = false;
-    let leftOnPurpose = false;
-    let answered = false;
-    const conn = new RoomConnection(socket, {
-      onAlive: () => {
-        if (current === this.generation) this.lastAlive = this.now();
+    const conn = new RoomConnection(
+      socket,
+      {
+        onAlive: () => {
+          if (attempt.generation === this.generation) this.lastAlive = this.now();
+        },
+        onRoom: (message) => this.handleRoom(attempt, message),
+        onFriends: (message) => this.handleFriends(attempt, message),
+        onError: (message) => this.handleError(attempt, conn, message),
+        onLeft: () => this.handleLeft(attempt, conn),
+        onClose: () => this.handleClose(attempt, conn),
       },
-      onRoom: (message) => {
-        if (current !== this.generation) return;
-        answered = true;
-        if (this.attemptTimer !== null) clearTimeout(this.attemptTimer);
-        this.attemptTimer = null;
-        const wasInRoom = this.selfId !== null;
-        const sameSeat = this.selfId === message.selfId;
-        this.code = message.code;
-        this.selfId = message.selfId;
-        if (message.hostId !== undefined) this.hostId = message.hostId;
-        if (message.locationMode !== undefined) this.locationMode = message.locationMode;
-        this.retryIndex = null;
-        this.dropStartedAt = null;
-        this.reconnecting = false;
-        this.connecting = false;
-        this.error = null;
-        this.linkError = null;
-        const creds = this.pendingCreds ?? this.tabStorage.load();
-        const prior = this.tabStorage.load();
-        const self = message.friends.find((friend) => friend.id === message.selfId);
-        this.tabStorage.save({
-          code: message.code,
-          password: creds?.password ?? "",
-          name: creds?.name ?? "",
-          ...(self !== undefined && self.placed !== false
-            ? { lng: self.lng, lat: self.lat }
-            : prior?.lng !== undefined
-              ? { lng: prior.lng, lat: prior.lat }
-              : {}),
-          ...(message.resume !== undefined ? { resume: message.resume } : {}),
-        });
-        if (message.resume !== undefined) this.seatStorage.remember(message.code, message.resume);
-        this.pendingCreds = null;
-        this.url.pushRoom(message.code);
-        if (resuming && sameSeat) {
-          // Same seat back: keep the meeting run and this browser's pin.
-          this.dispatch({
-            type: "roomFriends",
-            friends: message.friends,
-            hostId: message.hostId,
-            locationMode: message.locationMode,
-          });
-        } else if (resuming) {
-          // The old seat had expired: a new one, but the friends, name and results stay.
-          this.dispatch({ type: "roomReseated", selfId: message.selfId, friends: message.friends });
-        } else {
-          this.dispatch({
-            type: "roomEntered",
-            code: message.code,
-            selfId: message.selfId,
-            friends: message.friends,
-            hostId: message.hostId,
-            locationMode: message.locationMode,
-          });
-        }
-        this.syncLiveness();
-        this.emitChange();
-        if (!wasInRoom) this.onOpenChange?.(false);
-      },
-      onFriends: (message) => {
-        if (current !== this.generation) return;
-        const selfId = this.selfId;
-        if (selfId !== null) {
-          const self = message.friends.find((friend) => friend.id === selfId);
-          if (self !== undefined && self.placed !== false) this.rememberSelfPoint(self.lng, self.lat);
-        }
-        if (message.hostId !== undefined) this.hostId = message.hostId;
-        if (message.locationMode !== undefined) this.locationMode = message.locationMode;
-        this.dispatch({
-          type: "roomFriends",
-          friends: message.friends,
-          hostId: message.hostId,
-          locationMode: message.locationMode,
-        });
-        this.emitChange();
-      },
-      onError: (message) => {
-        if (current !== this.generation) return;
-        if (resuming && !answered) {
-          // The room is gone, the password changed, or it is full.
-          failed = true;
-          conn.close();
-          this.giveUp(message);
-          return;
-        }
-        failed = true;
-        const wasExpired = this.error !== null && isMissingRoomError(this.error);
-        this.error = message;
-        if (this.selfId === null) {
-          this.connecting = false;
-          conn.close();
-        }
-        this.emitChange();
-        if (!wasExpired && isMissingRoomError(message)) {
-          this.onOpenChange?.(false);
-        }
-      },
-      onLeft: () => {
-        if (current !== this.generation) return;
-        leftOnPurpose = true;
-        this.resetToIdle({ closeConn: conn, pushHome: true });
-      },
-      onClose: () => {
-        if (current !== this.generation) return;
-        if (this.conn === conn) this.conn = null;
-        if (leftOnPurpose || failed) {
-          this.connecting = false;
-          this.emitChange();
-          return;
-        }
-        if (this.selfId !== null) {
-          // Not on purpose: keep friends and results, rejoin the same seat.
-          if (!resuming || answered) this.retryIndex = 0;
-          this.scheduleRetry();
-          return;
-        }
-        this.error = ROOM_SERVER_DOWN;
-        this.connecting = false;
-        this.emitChange();
-      },
-    });
+      undefined,
+      this.now,
+      (fn, ms) => this.timers.setTimeout(fn, ms),
+      (timer) => this.timers.clearTimeout(timer),
+    );
     this.conn = conn;
     if (resuming) {
-      // A busy tab runs this timer late, maybe before the queued reply: wait once more then.
-      const arm = (due: number) => {
-        this.attemptTimer = setTimeout(() => {
-          this.attemptTimer = null;
-          if (current !== this.generation || answered) return;
-          if (this.now() - due > LATE_TIMER_MS) {
-            arm(this.now() + 1000);
-            return;
-          }
-          conn.close();
-        }, Math.max(0, due - this.now()));
-      };
-      arm(this.now() + ROOM_ATTEMPT_TIMEOUT_MS);
+      this.armAttemptTimeout(attempt, conn, this.now() + ROOM_ATTEMPT_TIMEOUT_MS);
     }
     this.emitChange();
     hello(conn);
+  }
+
+  private handleRoom(attempt: BeginAttempt, message: Extract<ServerMessage, { op: "room" }>): void {
+    if (attempt.generation !== this.generation) return;
+    attempt.answered = true;
+    if (this.attemptTimer !== null) this.timers.clearTimeout(this.attemptTimer);
+    this.attemptTimer = null;
+    const wasInRoom = this.selfId !== null;
+    const sameSeat = this.selfId === message.selfId;
+    this.code = message.code;
+    this.selfId = message.selfId;
+    if (message.hostId !== undefined) this.hostId = message.hostId;
+    if (message.locationMode !== undefined) this.locationMode = message.locationMode;
+    this.retryIndex = null;
+    this.dropStartedAt = null;
+    this.reconnecting = false;
+    this.connecting = false;
+    this.error = null;
+    this.linkError = null;
+    const creds = this.pendingCreds ?? this.tabStorage.load();
+    const prior = this.tabStorage.load();
+    const self = message.friends.find((friend) => friend.id === message.selfId);
+    this.tabStorage.save({
+      code: message.code,
+      password: creds?.password ?? "",
+      name: creds?.name ?? "",
+      ...(self !== undefined && self.placed !== false
+        ? { lng: self.lng, lat: self.lat }
+        : prior?.lng !== undefined
+          ? { lng: prior.lng, lat: prior.lat }
+          : {}),
+      ...(message.resume !== undefined ? { resume: message.resume } : {}),
+    });
+    if (message.resume !== undefined) this.seatStorage.remember(message.code, message.resume);
+    this.pendingCreds = null;
+    this.url.pushRoom(message.code);
+    if (attempt.resuming && sameSeat) {
+      // Same seat back: keep the meeting run and this browser's pin.
+      this.dispatch({
+        type: "roomFriends",
+        friends: message.friends,
+        hostId: message.hostId,
+        locationMode: message.locationMode,
+      });
+    } else if (attempt.resuming) {
+      // The old seat had expired: a new one, but the friends, name and results stay.
+      this.dispatch({ type: "roomReseated", selfId: message.selfId, friends: message.friends });
+    } else {
+      this.dispatch({
+        type: "roomEntered",
+        code: message.code,
+        selfId: message.selfId,
+        friends: message.friends,
+        hostId: message.hostId,
+        locationMode: message.locationMode,
+      });
+    }
+    this.syncLiveness();
+    this.emitChange();
+    if (!wasInRoom) this.onOpenChange?.(false);
+  }
+
+  private handleFriends(attempt: BeginAttempt, message: Extract<ServerMessage, { op: "friends" }>): void {
+    if (attempt.generation !== this.generation) return;
+    const selfId = this.selfId;
+    if (selfId !== null) {
+      const self = message.friends.find((friend) => friend.id === selfId);
+      if (self !== undefined && self.placed !== false) this.rememberSelfPoint(self.lng, self.lat);
+    }
+    if (message.hostId !== undefined) this.hostId = message.hostId;
+    if (message.locationMode !== undefined) this.locationMode = message.locationMode;
+    this.dispatch({
+      type: "roomFriends",
+      friends: message.friends,
+      hostId: message.hostId,
+      locationMode: message.locationMode,
+    });
+    this.emitChange();
+  }
+
+  private handleError(attempt: BeginAttempt, conn: RoomConnection, message: string): void {
+    if (attempt.generation !== this.generation) return;
+    attempt.failed = true;
+    if (attempt.resuming && !attempt.answered) {
+      // The room is gone, the password changed, or it is full.
+      conn.close();
+      this.giveUp(message);
+      return;
+    }
+    this.setError(message, () => {
+      if (this.selfId === null) {
+        this.connecting = false;
+        conn.close();
+      }
+    });
+  }
+
+  private handleLeft(attempt: BeginAttempt, conn: RoomConnection): void {
+    if (attempt.generation !== this.generation) return;
+    attempt.leftOnPurpose = true;
+    this.resetToIdle({ closeConn: conn, pushHome: true });
+  }
+
+  private handleClose(attempt: BeginAttempt, conn: RoomConnection): void {
+    if (attempt.generation !== this.generation) return;
+    if (this.conn === conn) this.conn = null;
+    if (attempt.leftOnPurpose || attempt.failed) {
+      this.connecting = false;
+      this.emitChange();
+      return;
+    }
+    if (this.selfId !== null) {
+      // Not on purpose: keep friends and results, rejoin the same seat.
+      if (!attempt.resuming || attempt.answered) this.retryIndex = 0;
+      this.scheduleRetry();
+      return;
+    }
+    this.connecting = false;
+    this.setError(ROOM_SERVER_DOWN);
+  }
+
+  private armAttemptTimeout(attempt: BeginAttempt, conn: RoomConnection, due: number): void {
+    // A busy tab runs this timer late, maybe before the queued reply: wait once more then.
+    this.attemptTimer = this.timers.setTimeout(() => {
+      this.attemptTimer = null;
+      if (attempt.generation !== this.generation || attempt.answered) return;
+      if (this.now() - due > LATE_TIMER_MS) {
+        this.armAttemptTimeout(attempt, conn, this.now() + 1000);
+        return;
+      }
+      conn.close();
+    }, Math.max(0, due - this.now()));
   }
 
   private attemptResume(): void {
@@ -779,8 +825,9 @@ export class RoomClient<R> {
     this.connecting = false;
     this.clearTimers();
     this.emitChange();
-    const delay = ROOM_RETRY_DELAYS_MS[Math.min(index, ROOM_RETRY_DELAYS_MS.length - 1)];
-    this.retryTimer = setTimeout(() => this.attemptResume(), delay);
+    const delay =
+      ROOM_RETRY_DELAYS_MS[Math.min(index, ROOM_RETRY_DELAYS_MS.length - 1)] ?? ROOM_RETRY_DELAYS_MS[5];
+    this.retryTimer = this.timers.setTimeout(() => this.attemptResume(), delay);
   }
 
   private maybeAutoJoin(): void {

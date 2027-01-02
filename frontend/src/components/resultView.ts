@@ -49,6 +49,15 @@ export function hasAllRealDurations(result: SolveOk): boolean {
   return allLegsHaveDuration(result.friends);
 }
 
+/** Total real travel duration in seconds from `total_duration_s` or summed across friends when all have finite durations; null otherwise. */
+export function totalDurationSeconds(result: SolveOk): number | null {
+  if (hasFiniteDuration(result.total_duration_s)) return result.total_duration_s;
+  if (hasAllRealDurations(result)) {
+    return result.friends.reduce((sum, f) => sum + (f.duration_s as number), 0);
+  }
+  return null;
+}
+
 /** Real `duration_s` when finite, otherwise falls back to mode-specific average speed. */
 export function effectiveDurationS(
   duration_s: number | null | undefined,

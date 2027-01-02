@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { schemeRouteColor, useColorScheme } from "../theme";
-import type { FairShop, Objective } from "../types/api";
+import type { FairShop, MetroRoute, Objective } from "../types/api";
+import { trackFunnelEvent, type FunnelMode } from "../api/metrics";
 import { copyToClipboard } from "./clipboard";
 import { formatKm, formatLocation } from "./format";
+import { findNearestMrt, type NearestMrt } from "./metroNearby";
+import { googleMapsDirectionsUrl, googleMapsPlaceUrl } from "./nearbyPlaces";
 import { hasFiniteDuration, sortLegsByTravelTime, travelTimeText } from "./resultView";
 import { SHOP_LIST_TITLE, sortShopsForObjective, topShopBadge } from "./shopRanking";
 import { selectedShop, shopShareText } from "./shops";
@@ -18,12 +21,20 @@ export default function ShopList({
   selectedId,
   objective,
   friendColors,
+  avoidHighways = false,
+  metroRoutes,
+  funnelMode = "car",
+  inRoom = false,
   onSelect,
 }: {
   shops: FairShop[];
   selectedId: string | null;
   objective: Objective;
   friendColors?: Record<string, string>;
+  avoidHighways?: boolean;
+  metroRoutes?: readonly MetroRoute[];
+  funnelMode?: FunnelMode;
+  inRoom?: boolean;
   onSelect: (placeId: string) => void;
 }) {
   const scheme = useColorScheme();
@@ -68,6 +79,49 @@ export default function ShopList({
     return page;
   }, [filtered, visibleCount, selected]);
 
+  // Precompute per-shop display data once per shop list / metro routes change.
+  const shopMetaById = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        where: string;
+        nearestMrt: NearestMrt | null;
+        sortedLegs: ReturnType<typeof sortLegsByTravelTime<FairShop["friends"][number]>>;
+        avgDist: number;
+        avgDurS: number | null;
+        isTop: boolean;
+        compactMaxTime: string;
+        compactAvgTime: string;
+        totalDistText: string;
+      }
+    >();
+    const topId = ordered[0]?.place_id;
+    const hasMetro = Boolean(metroRoutes?.length);
+    for (const shop of ordered) {
+      const sortedLegs = sortLegsByTravelTime(shop.friends);
+      const avgDist =
+        sortedLegs.length > 0
+          ? sortedLegs.reduce((sum, leg) => sum + leg.distance_m, 0) / sortedLegs.length
+          : 0;
+      const avgDurS =
+        hasFiniteDuration(shop.total_duration_s) && shop.friends.length > 0
+          ? shop.total_duration_s / shop.friends.length
+          : null;
+      map.set(shop.place_id, {
+        where: formatLocation(shop.county, shop.district),
+        nearestMrt: hasMetro ? findNearestMrt(shop.lon, shop.lat, metroRoutes!) : null,
+        sortedLegs,
+        avgDist,
+        avgDurS,
+        isTop: shop.place_id === topId,
+        compactMaxTime: travelTimeText(shop.max_duration_s, shop.max_distance_m).replace(/^約\s*/, ""),
+        compactAvgTime: travelTimeText(avgDurS, avgDist).replace(/^約\s*/, ""),
+        totalDistText: formatKm(shop.total_distance_m),
+      });
+    }
+    return map;
+  }, [ordered, metroRoutes]);
+
   useEffect(() => {
     if (selectedId !== null) setPressingId(null);
   }, [selectedId]);
@@ -79,12 +133,19 @@ export default function ShopList({
 
   if (ordered.length === 0 || selected === null) return null;
   const title = SHOP_LIST_TITLE[objective];
-  const text = shopShareText(selected, googlePlaceId);
+  const directionsOptions = avoidHighways ? { avoidHighways: true } : undefined;
+  const selectedPlace = { ...selected, googlePlaceId };
+  const text = shopShareText(selected, googlePlaceId, directionsOptions);
+  const infoUrl = googleMapsPlaceUrl(selectedPlace);
+  const navUrl = googleMapsDirectionsUrl(selectedPlace, directionsOptions);
   const remaining = Math.max(0, filtered.length - shown.length);
   const showCollapse = visibleCount > SHOP_PAGE_SIZE && remaining === 0 && filtered.length > SHOP_PAGE_SIZE;
 
   const copy = (mode: "copy" | "share" = "copy") => {
-    void copyToClipboard(text).then((ok) => setCopyStatus({ mode, ok }));
+    void copyToClipboard(text).then((ok) => {
+      if (ok) trackFunnelEvent({ event: "share_copy", mode: funnelMode, room: inRoom });
+      setCopyStatus({ mode, ok });
+    });
   };
 
   return (
@@ -127,18 +188,9 @@ export default function ShopList({
         {shown.map((shop) => {
           const on = shop.place_id === selected.place_id;
           const pressing = pressingId === shop.place_id;
-          const where = formatLocation(shop.county, shop.district);
-          const sortedLegs = sortLegsByTravelTime(shop.friends);
+          const meta = shopMetaById.get(shop.place_id)!;
+          const { where, nearestMrt, sortedLegs, isTop, compactMaxTime, compactAvgTime, totalDistText } = meta;
           const compactLegs = !on && !pressing && sortedLegs.length > COMPACT_LEG_THRESHOLD;
-          const isTop = shop.place_id === ordered[0]?.place_id;
-          const avgDist =
-            sortedLegs.length > 0
-              ? sortedLegs.reduce((sum, leg) => sum + leg.distance_m, 0) / sortedLegs.length
-              : 0;
-          const avgDurS =
-            hasFiniteDuration(shop.total_duration_s) && shop.friends.length > 0
-              ? shop.total_duration_s / shop.friends.length
-              : null;
           return (
             <li key={shop.place_id}>
               <button
@@ -162,13 +214,19 @@ export default function ShopList({
                 <span className="shop-list__meta">
                   {shop.category}，{where}
                 </span>
+                {nearestMrt && (
+                  <span className="shop-list__mrt">
+                    <span
+                      className="shop-list__mrt-dot"
+                      aria-hidden
+                      style={{ background: nearestMrt.color }}
+                    />
+                    <span>{nearestMrt.label}</span>
+                  </span>
+                )}
                 {compactLegs ? (
                   <span className="shop-list__summary">
-                    最遠{" "}
-                    {travelTimeText(shop.max_duration_s, shop.max_distance_m).replace(/^約\s*/, "")}{" "}
-                    · 平均{" "}
-                    {travelTimeText(avgDurS, avgDist).replace(/^約\s*/, "")}{" "}
-                    · 總距 {formatKm(shop.total_distance_m)}
+                    最遠 {compactMaxTime} · 平均 {compactAvgTime} · 總距 {totalDistText}
                   </span>
                 ) : (
                   <span className="shop-list__legs">
@@ -221,6 +279,23 @@ export default function ShopList({
         </div>
       )}
       <div className="shop-list__share">
+        <a
+          className="shop-list__nav-link"
+          href={navUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={() => trackFunnelEvent({ event: "maps_open", mode: funnelMode, room: inRoom })}
+        >
+          前往導航
+        </a>
+        <a
+          className="shop-list__info-link"
+          href={infoUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          店家資訊
+        </a>
         <button type="button" onClick={() => copy("copy")}>
           <Copy size={14} aria-hidden />
           {copyStatus?.mode === "copy" && copyStatus.ok ? "已複製" : "複製店家清單"}

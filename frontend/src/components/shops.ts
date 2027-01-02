@@ -1,6 +1,10 @@
 import type { FairShop, SolveOk } from "../types/api";
 import { formatKm, formatLocation } from "./format";
-import { googleMapsPlaceUrl } from "./nearbyPlaces";
+import {
+  googleMapsDirectionsUrl,
+  googleMapsPlaceUrl,
+  type GoogleMapsDirectionsOptions,
+} from "./nearbyPlaces";
 import { travelTimeText } from "./resultView";
 
 /** The shop to draw. An unknown id falls back to the fairest one. */
@@ -49,8 +53,12 @@ export function applySelectedShop(result: SolveOk, placeId: string | null): Solv
   };
 }
 
-/** Text for a LINE group: shop, each friend's drive time & distance, and a maps link. */
-export function shopShareText(shop: FairShop, googlePlaceId?: string | null): string {
+/** Text for a LINE group: shop, each friend's drive time & distance, plus separate navigate and store-info links. */
+export function shopShareText(
+  shop: FairShop,
+  googlePlaceId?: string | null,
+  options?: GoogleMapsDirectionsOptions,
+): string {
   const where = formatLocation(shop.county, shop.district);
   const kind = where === "無法判斷縣市" ? shop.category : `${shop.category}，${where}`;
   const legs = shop.friends
@@ -59,5 +67,10 @@ export function shopShareText(shop: FairShop, googlePlaceId?: string | null): st
         `${leg.name} ${travelTimeText(leg.duration_s, leg.distance_m)}（${formatKm(leg.distance_m)}）`,
     )
     .join("、");
-  return `${shop.name}（${kind}）\n${legs}\n${googleMapsPlaceUrl({ ...shop, googlePlaceId })}`;
+  const place = { ...shop, googlePlaceId };
+  return (
+    `${shop.name}（${kind}）\n${legs}\n` +
+    `導航：${googleMapsDirectionsUrl(place, options)}\n` +
+    `店家資訊：${googleMapsPlaceUrl(place)}`
+  );
 }

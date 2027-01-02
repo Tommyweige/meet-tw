@@ -601,3 +601,19 @@ describe("sliced search layers", () => {
     }
   });
 });
+
+describe("route cache stability", () => {
+  it("reuses drawn route data when only friend names change and updates route labels", () => {
+    const renamed: SolveOk = {
+      ...result,
+      friends: result.friends.map((f, i) => ({ ...f, name: i === 0 ? "阿明" : "阿華" })),
+    };
+    const first = buildLayers({ run, result, stepOf: () => 1, finished: true, reveal: 1 });
+    const second = buildLayers({ run, result: renamed, stepOf: () => 1, finished: true, reveal: 1 });
+    expect(props(second, "route-core").data).toBe(props(first, "route-core").data);
+    expect(props(second, "route-core").updateTriggers).toEqual(props(first, "route-core").updateTriggers);
+    const labelTexts = mapData<string>(second, "route-labels", "getText");
+    expect(labelTexts[0]).toContain("阿明");
+    expect(labelTexts[1]).toContain("阿華");
+  });
+});

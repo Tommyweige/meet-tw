@@ -9,6 +9,12 @@ export const METRO_SOURCE_ID = "metro-routes";
 export const METRO_STATION_LAYER_ID = "metro-stations";
 export const METRO_STATION_SOURCE_ID = "metro-stations";
 
+/** Canonical metro opacity levels: dimmed while routes are active so active routes stay dominant. */
+export const METRO_LINE_OPACITY_IDLE = 0.5;
+export const METRO_LINE_OPACITY_ACTIVE = 0.3;
+export const METRO_STATION_OPACITY_IDLE = 0.95;
+export const METRO_STATION_OPACITY_ACTIVE = 0.78;
+
 /** About 200 m. The same name this close is one station, not two labels. */
 const SAME_STATION_DEGREES = 0.002;
 
@@ -118,7 +124,7 @@ export function metroStationLayerSpec(
       "text-halo-color": tokens.metroStationHalo,
       "text-halo-width": 1.25,
       "text-halo-blur": 0.2,
-      "text-opacity": hasActiveRoutes ? 0.78 : 0.95,
+      "text-opacity": hasActiveRoutes ? METRO_STATION_OPACITY_ACTIVE : METRO_STATION_OPACITY_IDLE,
     },
   };
 }
@@ -142,7 +148,7 @@ export function metroLayerSpec(visibility: "visible" | "none", hasActiveRoutes =
         ["zoom"],
         ...number[],
       ],
-      "line-opacity": hasActiveRoutes ? 0.3 : 0.5,
+      "line-opacity": hasActiveRoutes ? METRO_LINE_OPACITY_ACTIVE : METRO_LINE_OPACITY_IDLE,
     },
   };
 }

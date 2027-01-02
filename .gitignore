@@ -15,6 +15,7 @@ __pycache__/
 *.sqlite-wal
 *.sqlite-shm
 frontend/tsconfig.tsbuildinfo
+frontend/vite.preview.config.ts
 
 # Python
 .venv/

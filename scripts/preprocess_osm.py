@@ -22,17 +22,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "backend"))
 
 from app.graph.build import build_graph, prune_to_strong_cores
-from app.places.build import (
-    build_admin_areas,
-    build_places,
-    save_admin_areas,
-    save_places,
-    snap_places_to_nodes,
-)
 from tqdm import tqdm
 
 DEFAULT_PBF = REPO_ROOT / "backend" / "data" / "taiwan-latest.osm.pbf"
 DEFAULT_OUT = REPO_ROOT / "backend" / "data" / "cache"
+COASTLINE_PATH = REPO_ROOT / "frontend" / "src" / "map" / "taiwanMainIsland.json"
 
 log = logging.getLogger("preprocess_osm")
 
@@ -81,6 +75,7 @@ POI_FILTER = {
 
 def _build_admin(pbf: Path, path: Path):
     import pyrosm
+    from app.places.build import build_admin_areas, save_admin_areas
 
     boundaries = pyrosm.OSM(str(pbf)).get_boundaries(boundary_type="administrative")
     admin = build_admin_areas(boundaries)
@@ -96,6 +91,7 @@ def _build_places(pbf: Path, path: Path, nodes):
     coordinates only: road geometries stay out of this step.
     """
     import pyrosm
+    from app.places.build import build_places, save_places, snap_places_to_nodes
 
     pois = pyrosm.OSM(str(pbf)).get_pois(custom_filter=POI_FILTER, extra_attributes=["cuisine"])
     places = build_places(pois)
@@ -157,6 +153,13 @@ def main(argv: list[str] | None = None) -> int:
 
     pbf: Path = args.pbf.resolve()
     out: Path = args.out.resolve()
+    if not COASTLINE_PATH.is_file():
+        print(
+            f"Coastline file not found: {COASTLINE_PATH} "
+            "(expected frontend/src/map/taiwanMainIsland.json; staging directories must include it)",
+            file=sys.stderr,
+        )
+        return 1
     if not pbf.exists():
         print(f"PBF not found: {pbf}", file=sys.stderr)
         return 1

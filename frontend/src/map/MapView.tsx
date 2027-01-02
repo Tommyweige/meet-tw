@@ -277,6 +277,22 @@ export default function MapView({
   const onSlowRef = useRef(onSlowFrames);
   onSlowRef.current = onSlowFrames;
   const pointMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const pointTextRef = useRef<HTMLSpanElement | null>(null);
+  const pulseMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const pointLabelText = pointLabel?.text;
+  const pointLabelHref = pointLabel?.href;
+  const pointLabelLon = pointLabel?.lon;
+  const pointLabelLat = pointLabel?.lat;
+  const stablePointLabel = useMemo(
+    () =>
+      pointLabelText !== undefined &&
+      pointLabelHref !== undefined &&
+      pointLabelLon !== undefined &&
+      pointLabelLat !== undefined
+        ? { text: pointLabelText, href: pointLabelHref, lon: pointLabelLon, lat: pointLabelLat }
+        : null,
+    [pointLabelText, pointLabelHref, pointLabelLon, pointLabelLat],
+  );
   const paddingKeySeen = useRef<string | null>(null);
   const paddingNow = paddingKey(fitPadding);
   const onHoverMarkerRef = useRef(onHoverMarker);
@@ -342,7 +358,7 @@ export default function MapView({
         themedPrepared,
         slicedRun,
         labelResult,
-        pointLabel,
+        pointLabel: stablePointLabel,
         ownFriendId,
         highlightedFriendId,
         fitPadding: fitPaddingRef.current ?? DEFAULT_FIT_PADDING,
@@ -442,6 +458,11 @@ export default function MapView({
       ignoreCloseRef.current = true;
       sceneRef.current?.dispose();
       sceneRef.current = null;
+      pointMarkerRef.current?.remove();
+      pointMarkerRef.current = null;
+      pointTextRef.current = null;
+      pulseMarkerRef.current?.remove();
+      pulseMarkerRef.current = null;
       markersRef.current?.destroy();
       markersRef.current = null;
       pendingPopupRef.current = null;
@@ -480,50 +501,71 @@ export default function MapView({
   }, [pending, pendingLabel]);
 
   // 縣市, 區, and the road, sitting on that point. The pin marks it as a Google Maps link.
+  // Reuse the existing DOM markers via setLngLat() and in-place content updates to avoid churn.
   useEffect(() => {
     const map = mapRef.current;
-    pointMarkerRef.current?.remove();
-    pointMarkerRef.current = null;
-    if (!map || !pointLabel) return;
-    const link = document.createElement("a");
-    link.className = "map-point-label";
-    link.href = pointLabel.href;
-    link.target = "_blank";
-    link.rel = "noopener noreferrer";
-    link.setAttribute("aria-label", `${pointLabel.text}，Google 地圖`);
-    const text = document.createElement("span");
-    const parts = pointLabel.text.split(" ");
-    if (parts.length > 1) {
-      const main = document.createElement("strong");
-      main.textContent = parts[0] ?? "";
-      const sub = document.createElement("span");
-      sub.className = "map-point-label__sub";
-      sub.textContent = ` · ${parts.slice(1).join(" ")}`;
-      text.append(main, sub);
-    } else {
-      text.textContent = pointLabel.text;
+    if (!map || !stablePointLabel) {
+      pointMarkerRef.current?.remove();
+      pointMarkerRef.current = null;
+      pointTextRef.current = null;
+      pulseMarkerRef.current?.remove();
+      pulseMarkerRef.current = null;
+      return;
     }
-    link.append(googleMapsIcon(), text);
-    link.title = "在 Google 地圖開啟";
-    link.addEventListener("pointerdown", (event) => event.stopPropagation());
-    link.addEventListener("mousedown", (event) => event.stopPropagation());
-    link.addEventListener("click", (event) => event.stopPropagation());
-    const marker = new maplibregl.Marker({ element: link, anchor: "bottom", offset: [0, -40] })
-      .setLngLat([pointLabel.lon, pointLabel.lat])
-      .addTo(map);
-    pointMarkerRef.current = marker;
-    const pulseEl = document.createElement("div");
-    pulseEl.className = "meeting-pulse-ring";
-    pulseEl.setAttribute("aria-hidden", "true");
-    const pulseMarker = new maplibregl.Marker({ element: pulseEl, anchor: "center" })
-      .setLngLat([pointLabel.lon, pointLabel.lat])
-      .addTo(map);
-    return () => {
-      marker.remove();
-      pulseMarker.remove();
-      if (pointMarkerRef.current === marker) pointMarkerRef.current = null;
-    };
-  }, [pointLabel]);
+    let marker = pointMarkerRef.current;
+    let text = pointTextRef.current;
+    if (!marker || !text) {
+      const link = document.createElement("a");
+      link.className = "map-point-label";
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      text = document.createElement("span");
+      link.append(googleMapsIcon(), text);
+      link.title = "在 Google 地圖開啟";
+      link.addEventListener("pointerdown", (event) => event.stopPropagation());
+      link.addEventListener("mousedown", (event) => event.stopPropagation());
+      link.addEventListener("click", (event) => event.stopPropagation());
+      marker = new maplibregl.Marker({ element: link, anchor: "bottom", offset: [0, -40] })
+        .setLngLat([stablePointLabel.lon, stablePointLabel.lat])
+        .addTo(map);
+      pointMarkerRef.current = marker;
+      pointTextRef.current = text;
+    } else {
+      marker.setLngLat([stablePointLabel.lon, stablePointLabel.lat]);
+    }
+    const link = marker.getElement() as HTMLAnchorElement;
+    if (link.getAttribute("href") !== stablePointLabel.href) {
+      link.href = stablePointLabel.href;
+    }
+    const ariaLabel = `${stablePointLabel.text}，Google 地圖`;
+    if (link.getAttribute("aria-label") !== ariaLabel) {
+      link.setAttribute("aria-label", ariaLabel);
+    }
+    if (text.dataset.labelText !== stablePointLabel.text) {
+      text.dataset.labelText = stablePointLabel.text;
+      const parts = stablePointLabel.text.split(" ");
+      if (parts.length > 1) {
+        const main = document.createElement("strong");
+        main.textContent = parts[0] ?? "";
+        const sub = document.createElement("span");
+        sub.className = "map-point-label__sub";
+        sub.textContent = ` · ${parts.slice(1).join(" ")}`;
+        text.replaceChildren(main, sub);
+      } else {
+        text.textContent = stablePointLabel.text;
+      }
+    }
+    if (!pulseMarkerRef.current) {
+      const pulseEl = document.createElement("div");
+      pulseEl.className = "meeting-pulse-ring";
+      pulseEl.setAttribute("aria-hidden", "true");
+      pulseMarkerRef.current = new maplibregl.Marker({ element: pulseEl, anchor: "center" })
+        .setLngLat([stablePointLabel.lon, stablePointLabel.lat])
+        .addTo(map);
+    } else {
+      pulseMarkerRef.current.setLngLat([stablePointLabel.lon, stablePointLabel.lat]);
+    }
+  }, [stablePointLabel]);
 
   // Escape cancels only while a confirmation is open.
   useEffect(() => {
@@ -678,9 +720,9 @@ export default function MapView({
     const meetingPt = run?.result?.meeting
       ? ([run.result.meeting.lon, run.result.meeting.lat] as [number, number])
       : null;
-    const pt: [number, number] | null = meetingPt ?? (pointLabel ? [pointLabel.lon, pointLabel.lat] : null);
+    const pt: [number, number] | null = meetingPt ?? (stablePointLabel ? [stablePointLabel.lon, stablePointLabel.lat] : null);
     markersRef.current?.setAvoidPoint(pt);
-  }, [run, pointLabel]);
+  }, [run, stablePointLabel]);
 
   // Push declarative scene props into the imperative MapSceneController.
   useEffect(() => {
@@ -689,7 +731,7 @@ export default function MapView({
       themedPrepared,
       slicedRun,
       labelResult,
-      pointLabel,
+      pointLabel: stablePointLabel,
       ownFriendId,
       highlightedFriendId,
       fitPadding: fitPadding ?? DEFAULT_FIT_PADDING,
@@ -704,7 +746,7 @@ export default function MapView({
     themedPrepared,
     slicedRun,
     labelResult,
-    pointLabel,
+    stablePointLabel,
     ownFriendId,
     highlightedFriendId,
     fitPadding,

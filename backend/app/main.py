@@ -7,6 +7,7 @@ cache the app still starts; graph endpoints then answer 503.
 
 from __future__ import annotations
 
+import hmac
 import os
 import threading
 from contextlib import asynccontextmanager
@@ -16,11 +17,19 @@ from typing import Annotated, Literal
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    field_validator,
+    model_validator,
+)
 from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES, GZipMiddleware
 
 from app import coverage, metro
 from app.geocode import Geocoder, GeocodeUnavailable
+from app.metrics import EventName, MetricsStore, TravelMode, classify_mode
 from app.places.categories import SHOP_CATEGORY_IDS, ordered_categories
 from app.places.google_place_id import GooglePlaceIdResolver
 from app.places.google_text_search import GoogleProTextSearch
@@ -55,6 +64,11 @@ async def lifespan(app: FastAPI):
     google_search = GoogleProTextSearch(quota_db_path=place_cache)
     app.state.google_places = GooglePlaceIdResolver(cache_path=place_cache)
     app.state.google_search = google_search
+    metrics_db = (
+        os.environ.get("TRN_METRICS_DB")
+        or str(Path(cache_dir) / "metrics.sqlite")
+    )
+    app.state.metrics = MetricsStore(db_path=metrics_db)
     app.state.solve_limiter.reset()
     app.state.geocode_limiter.reset()
     app.state.suggest_limiter.reset()
@@ -62,9 +76,13 @@ async def lifespan(app: FastAPI):
     app.state.snap_limiter.reset()
     app.state.google_id_limiter.reset()
     app.state.runs_limiter.reset()
+    app.state.metrics_limiter.reset()
     if app.state.service is not None:
         app.state.service.google_search = google_search
     yield
+    if app.state.metrics is not None:
+        app.state.metrics.close()
+    app.state.metrics = None
     if app.state.google_search is not None:
         app.state.google_search.close()
     app.state.google_search = None
@@ -87,6 +105,7 @@ app.add_middleware(
 # One process-wide geocoder so its throttle and cache are shared; tests replace it.
 app.state.geocoder = Geocoder()
 app.state.google_places = GooglePlaceIdResolver()
+app.state.metrics = MetricsStore()
 app.state.solve_limiter = SlidingWindowLimiter(limit=8, window_s=60.0)
 app.state.geocode_limiter = SlidingWindowLimiter(limit=10, window_s=60.0)
 app.state.suggest_limiter = SlidingWindowLimiter(limit=60, window_s=60.0)
@@ -94,6 +113,7 @@ app.state.dijkstra_limiter = SlidingWindowLimiter(limit=20, window_s=60.0)
 app.state.snap_limiter = SlidingWindowLimiter(limit=30, window_s=60.0)
 app.state.google_id_limiter = SlidingWindowLimiter(limit=30, window_s=60.0)
 app.state.runs_limiter = SlidingWindowLimiter(limit=120, window_s=60.0)
+app.state.metrics_limiter = SlidingWindowLimiter(limit=120, window_s=60.0)
 app.state.solve_slots = threading.BoundedSemaphore(3)
 
 
@@ -135,6 +155,7 @@ DijkstraRateLimit = Depends(_rate_limit("dijkstra_limiter", "操作太頻繁，�
 SnapRateLimit = Depends(_rate_limit("snap_limiter", "操作太頻繁，請稍候再試"))
 GoogleIdRateLimit = Depends(_rate_limit("google_id_limiter", "查詢太頻繁，請稍候再試"))
 RunsRateLimit = Depends(_rate_limit("runs_limiter", "請求過於頻繁，請稍候再試"))
+MetricsRateLimit = Depends(_rate_limit("metrics_limiter", "請求過於頻繁，請稍候再試"))
 SolveSlot = Depends(_solve_slot)
 
 
@@ -565,11 +586,19 @@ def places_suggest(
     response_model=SolveResponse,
     dependencies=[SolveRateLimit, SolveSlot],
 )
-def meeting_solve(body: SolveRequest, service: Service, ip: SolveIp):
+def meeting_solve(body: SolveRequest, service: Service, ip: SolveIp, request: Request):
     friends = [f.model_dump() for f in body.friends]
-    if body.destination is not None:
-        return service.solve_fixed(friends, body.destination.model_dump())
-    return service.solve(friends, body.objective, body.categories, client_ip=ip)
+    result = (
+        service.solve_fixed(friends, body.destination.model_dump())
+        if body.destination is not None
+        else service.solve(friends, body.objective, body.categories, client_ip=ip)
+    )
+    status = result.get("status") if isinstance(result, dict) else getattr(result, "status", None)
+    if status == "ok":
+        metrics: MetricsStore | None = getattr(request.app.state, "metrics", None)
+        if metrics is not None:
+            metrics.record("solve_ok", classify_mode(f["mode"] for f in friends), room=False)
+    return result
 
 
 @app.post(
@@ -691,3 +720,45 @@ def run_events(
         return service.events(run_id, friend_id, offset, limit)
     except RunNotFoundError as exc:
         raise _not_found(exc) from None
+
+
+class MetricsEventRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    event: EventName
+    mode: TravelMode = "car"
+    room: StrictBool = False
+
+
+def _require_metrics_token(request: Request) -> None:
+    expected = (os.environ.get("TRN_METRICS_TOKEN") or "").strip()
+    if not expected:
+        raise HTTPException(status_code=404, detail="Not Found")
+    provided = ""
+    auth = request.headers.get("authorization") or ""
+    if auth.lower().startswith("bearer "):
+        provided = auth[7:].strip()
+    if not provided:
+        provided = (request.headers.get("x-metrics-token") or "").strip()
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+
+@app.post(
+    "/api/metrics/event",
+    status_code=204,
+    dependencies=[MetricsRateLimit],
+)
+def record_metrics_event(body: MetricsEventRequest, request: Request) -> Response:
+    metrics: MetricsStore | None = getattr(request.app.state, "metrics", None)
+    if metrics is not None:
+        metrics.record(body.event, body.mode, body.room)
+    return Response(status_code=204)
+
+
+@app.get("/api/metrics", dependencies=[Depends(_require_metrics_token)])
+def get_metrics(request: Request) -> dict:
+    metrics: MetricsStore | None = getattr(request.app.state, "metrics", None)
+    if metrics is None:
+        return MetricsStore().summary()
+    return metrics.summary()

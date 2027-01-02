@@ -665,4 +665,35 @@ describe("MapSceneController", () => {
     // Second dispose is a safe no-op.
     expect(() => controller.dispose()).not.toThrow();
   });
+
+  it("skips redundant applyChoice on run change and omits forced timeout on warmup requestIdleCallback", () => {
+    const fakeEnv = makeFakeEnv();
+    const idleOpts: unknown[] = [];
+    fakeEnv.env.requestIdleCallback = (cb, opts) => {
+      idleOpts.push(opts);
+      const id = fakeEnv.idles.size + 100;
+      fakeEnv.idles.set(id, cb);
+      return id;
+    };
+    const fakeMap = makeFakeMap();
+    const fakeDeck = makeFakeDeck();
+    const fakeOverlay = makeFakeOverlay();
+
+    const controller = new MapSceneController({}, fakeEnv.env);
+    controller.attach({ map: fakeMap.map, overlay: fakeOverlay.overlay, deck: fakeDeck.deck }, baseState());
+    fakeMap.fire("style.load");
+    fakeEnv.advanceTimers(600);
+    expect(idleOpts).toEqual([undefined]);
+
+    fakeMap.layoutCalls.length = 0;
+    const player = new Player([], 1000);
+    const run = { result: sampleResult, prepared: emptyPreparedRun(), player, animated: false };
+    controller.update({ run, themedPrepared: run.prepared });
+    // Only metro visibility updates; base-layer visibility does not re-run when choice is unchanged.
+    expect(fakeMap.layoutCalls.filter((c) => c.id === "water" || c.id === "park" || c.id === "railway_dashline")).toEqual(
+      [],
+    );
+
+    controller.dispose();
+  });
 });

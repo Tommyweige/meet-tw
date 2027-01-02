@@ -4,6 +4,7 @@ import { ApiError, runErrorMessage } from "../api/errors";
 import { markDismissTap } from "../map/dismissGuard";
 import { onTaiwanIsland } from "../map/island";
 import type { GeocodeResult, PlaceSuggestion, ViewBox } from "../types/api";
+import { POPULAR_MRT_STATIONS } from "./metroNearby";
 import {
   defaultTarget,
   enterAction,
@@ -60,6 +61,7 @@ export default function PlaceSearch({ mode, points, onPick, onOffIsland, getView
   const [placing, setPlacing] = useState(false);
   const [suggestOpen, setSuggestOpen] = useState(false);
   const [suggestEmpty, setSuggestEmpty] = useState(false);
+  const [focused, setFocused] = useState(false);
   const [highlight, setHighlight] = useState<number | null>(null);
   /** Bumped per search (and when the list is closed) so a late response is ignored. */
   const requestId = useRef(0);
@@ -78,6 +80,7 @@ export default function PlaceSearch({ mode, points, onPick, onOffIsland, getView
     setSuggestions([]);
     setSuggestOpen(false);
     setSuggestEmpty(false);
+    setFocused(false);
     setHighlight(null);
   }, [mode]);
 
@@ -105,6 +108,7 @@ export default function PlaceSearch({ mode, points, onPick, onOffIsland, getView
   const close = () => {
     requestId.current++;
     cancelSuggest();
+    setFocused(false);
     setState(IDLE);
   };
 
@@ -133,6 +137,7 @@ export default function PlaceSearch({ mode, points, onPick, onOffIsland, getView
         setText("");
         setSuggestions([]);
         setSuggestOpen(false);
+        setFocused(false);
         setHighlight(null);
         // Done with the field: closes the list and, on a phone, the keyboard, so the map shows the new point.
         inputRef.current?.blur();
@@ -186,6 +191,7 @@ export default function PlaceSearch({ mode, points, onPick, onOffIsland, getView
   };
 
   const onFocus = () => {
+    setFocused(true);
     if (state.kind !== "idle" || placing) return;
     suggestSeq.current += 1;
     const seq = suggestSeq.current;
@@ -200,6 +206,7 @@ export default function PlaceSearch({ mode, points, onPick, onOffIsland, getView
     }
     setSuggestBusy(false);
     setSuggestOpen(false);
+    setFocused(false);
     setHighlight(null);
   };
 
@@ -245,10 +252,11 @@ export default function PlaceSearch({ mode, points, onPick, onOffIsland, getView
 
   const online = state.kind === "loading" || state.kind === "results" || state.kind === "empty" || state.kind === "error";
   const showSuggest = suggestOpen && suggestions.length > 0 && !online;
+  const showQuickPicks = focused && !gpsOnly && !placing && !online && normalizeQuery(text) === null;
 
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-    if (e.key === "Escape" && (state.kind !== "idle" || showSuggest)) {
+    if (e.key === "Escape" && (state.kind !== "idle" || showSuggest || showQuickPicks)) {
       e.preventDefault();
       close();
       return;
@@ -341,6 +349,34 @@ export default function PlaceSearch({ mode, points, onPick, onOffIsland, getView
               </button>
             );
           })}
+        </div>
+      )}
+      {showQuickPicks && (
+        <div
+          className="mrt-quick-picks"
+          role="group"
+          aria-label="熱門捷運站"
+        >
+          <span className="mrt-quick-picks__label">
+            熱門捷運站
+          </span>
+          {POPULAR_MRT_STATIONS.map((station) => (
+            <button
+              key={`${station.city}-${station.name}`}
+              type="button"
+              className="mrt-quick-picks__btn"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => pickPlace(station.lon, station.lat, station.name)}
+              title={`${station.city}・${station.name}`}
+            >
+              <span
+                className="mrt-quick-picks__dot"
+                aria-hidden
+                style={{ background: station.color }}
+              />
+              {station.label}
+            </button>
+          ))}
         </div>
       )}
       {suggestLoading && (

@@ -309,8 +309,30 @@ function buildSearchLayers(params: {
   return [...trees, ...frontiers];
 }
 
-const fullRoutesCache = new WeakMap<SolveOk, { light?: DrawnRoute[]; dark?: DrawnRoute[] }>();
-const routeLabelsCache = new WeakMap<SolveOk, RouteLabel[]>();
+const MAX_ROUTE_CACHE_ENTRIES = 32;
+
+function cacheSet<V>(map: Map<string, V>, key: string, value: V): V {
+  if (map.size >= MAX_ROUTE_CACHE_ENTRIES && !map.has(key)) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+  return value;
+}
+
+function routeGeomKey(result: SolveOk): string {
+  return `${result.run_id}|${result.meeting.lon},${result.meeting.lat}|${result.friends.length}|${result.total_distance_m}`;
+}
+
+function routeLabelCacheKey(result: SolveOk): string {
+  return `${routeGeomKey(result)}|${result.friends
+    .map((f) => `${f.friend_id}:${f.name}:${f.color}:${f.distance_m}`)
+    .join(";")}`;
+}
+
+const fullRoutesCache = new Map<string, DrawnRoute[]>();
+const offsetRoutesCache = new Map<string, DrawnRoute[]>();
+const routeLabelsCache = new Map<string, RouteLabel[]>();
 const meetingDatumCache = new WeakMap<SolveOk["meeting"], [SolveOk["meeting"]]>();
 
 function cachedMeetingDatum(m: SolveOk["meeting"]): [SolveOk["meeting"]] {
@@ -323,12 +345,10 @@ function cachedMeetingDatum(m: SolveOk["meeting"]): [SolveOk["meeting"]] {
 }
 
 function cachedRouteLabels(result: SolveOk): RouteLabel[] {
-  let labels = routeLabelsCache.get(result);
-  if (!labels) {
-    labels = routeLabels(result, 1);
-    routeLabelsCache.set(result, labels);
-  }
-  return labels;
+  const key = routeLabelCacheKey(result);
+  const existing = routeLabelsCache.get(key);
+  if (existing) return existing;
+  return cacheSet(routeLabelsCache, key, routeLabels(result, 1));
 }
 
 const ALWAYS_PASS_1: [number, number] = [0, 1];
@@ -370,31 +390,19 @@ function drawnRoutesFor(
   origin?: [number, number, number],
 ): DrawnRoute[] {
   if (reveal >= 1 && !origin) {
-    let byScheme = fullRoutesCache.get(result);
-    if (!byScheme) {
-      byScheme = {};
-      fullRoutesCache.set(result, byScheme);
-    }
-    return (byScheme[scheme] ??= buildDrawnRoutes(result, 1, scheme));
+    const key = `${routeGeomKey(result)}|${scheme}`;
+    const cached = fullRoutesCache.get(key);
+    if (cached) return cached;
+    return cacheSet(fullRoutesCache, key, buildDrawnRoutes(result, 1, scheme));
   }
   if (reveal >= 1 && origin) {
-    const key = `${scheme}:${origin[0]},${origin[1]}`;
-    let byKey = offsetRoutesCache.get(result);
-    if (!byKey) {
-      byKey = new Map();
-      offsetRoutesCache.set(result, byKey);
-    }
-    let built = byKey.get(key);
-    if (!built) {
-      built = buildDrawnRoutes(result, 1, scheme, origin);
-      byKey.set(key, built);
-    }
-    return built;
+    const key = `${routeGeomKey(result)}|${scheme}|${origin[0]},${origin[1]}`;
+    const cached = offsetRoutesCache.get(key);
+    if (cached) return cached;
+    return cacheSet(offsetRoutesCache, key, buildDrawnRoutes(result, 1, scheme, origin));
   }
   return buildDrawnRoutes(result, reveal, scheme, origin);
 }
-
-const offsetRoutesCache = new WeakMap<SolveOk, Map<string, DrawnRoute[]>>();
 
 /** Keys ("meeting", "route-<friendId>") of the labels that fit without covering a higher-priority one. */
 export function visibleLabels(
@@ -463,10 +471,11 @@ function routeLayers(
   // to stay concentric behind its own core line instead of drifting off as a detached shadow.
   const ROUTE_CASING_WIDTH = 9;
   const ROUTE_CORE_WIDTH = 4.5;
+  const geomKey = routeGeomKey(result);
   const pathTrigger = spotlight
-    ? `${reveal >= 1 ? result.run_id : reveal}:${spotlight.size}:${[...spotlight].join(",")}:${highlightedFriendId ?? ""}`
+    ? `${reveal >= 1 ? geomKey : reveal}:${spotlight.size}:${[...spotlight].join(",")}:${highlightedFriendId ?? ""}`
     : reveal >= 1
-      ? result
+      ? geomKey
       : reveal;
 
   const makeRouteLayer = (

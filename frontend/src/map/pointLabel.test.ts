@@ -53,4 +53,30 @@ describe("selectedPointLabel", () => {
   it("says when the county is unknown", () => {
     expect(selectedPointLabel({ lon: 121.5, lat: 25, county: null, district: null }).text).toBe("無法判斷縣市");
   });
+
+  it("keeps href on /maps/search and exposes directionsHref on /maps/dir with optional avoidHighways and googlePlaceId", () => {
+    const plain = selectedPointLabel({ lon: 121.55, lat: 25.04, county: "臺北市", district: "信義區", road: "信義路" });
+    expect(plain.href).toBe("https://www.google.com/maps/search/?api=1&query=25.04,121.55");
+    expect(plain.directionsHref).toBe(
+      "https://www.google.com/maps/dir/?api=1&destination=25.04,121.55&travelmode=driving",
+    );
+
+    const scooterWithPlaceId = selectedPointLabel(
+      {
+        lon: 121.55,
+        lat: 25.04,
+        county: "臺北市",
+        district: "信義區",
+        name: "紅鍋",
+        googlePlaceId: "ChIJ123",
+      },
+      { avoidHighways: true },
+    );
+    expect(scooterWithPlaceId.href).toBe(
+      `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent("紅鍋 臺北市信義區")}&query_place_id=ChIJ123`,
+    );
+    expect(scooterWithPlaceId.directionsHref).toBe(
+      `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent("紅鍋 臺北市信義區")}&destination_place_id=ChIJ123&travelmode=driving&avoid=highways`,
+    );
+  });
 });

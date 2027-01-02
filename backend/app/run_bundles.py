@@ -1,7 +1,7 @@
 """Internal builders and encoders for per-run ``roads`` and ``playback`` bundles.
 
 Debug JSON endpoints (``roads_payload`` / ``playback_payload``) and compact v2 array
-bundles (``encode_roads_bundle`` / ``encode_playback_bundle``) share the same node and
+bundles (``encode_roads_bundle`` / ``app.runcodec.encode_playback``) share the same node and
 edge indices defined by ``app.service._RunIndex``.
 """
 
@@ -12,7 +12,7 @@ import gzip
 import numpy as np
 import shapely
 
-from app.runcodec import encode_playback, encode_roads
+from app.runcodec import encode_roads
 
 COORD_DECIMALS = 6
 
@@ -51,17 +51,11 @@ def roads_arrays(graph, region, overlay, index) -> dict[str, np.ndarray]:
     offsets = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
     coords = shapely.get_coordinates(geoms).ravel()
 
-    frm = np.concatenate(
-        [graph.edge_from[kept], np.array([e["from_node"] for e in added], dtype=np.int64)]
-    )
-    to = np.concatenate(
-        [graph.edge_to[kept], np.array([e["to_node"] for e in added], dtype=np.int64)]
-    )
     return {
         "lon": lon,
         "lat": lat,
-        "from_index": index.node_index(frm),
-        "to_index": index.node_index(to),
+        "from_index": index.edge_from_index,
+        "to_index": index.edge_to_index,
         "coord_offsets": offsets,
         "coords": coords,
     }
@@ -132,11 +126,6 @@ def playback_payload(arrays: list[dict]) -> dict:
             for friend in arrays
         ]
     }
-
-
-def encode_playback_bundle(arrays: list[dict]) -> bytes:
-    """Encode per-friend playback arrays into the compact v2 binary bundle format."""
-    return encode_playback(arrays)
 
 
 def gzip_bundle(raw: bytes) -> bytes:

@@ -1263,6 +1263,115 @@ describe("shared room", () => {
     expect(next.meeting.friends).toBe(s.meeting.friends);
     expect(next.room).toBe(s.room);
   });
+
+  it("applies peer and echoed self travel-mode switches in roomFriends", () => {
+    let { session: s } = entered();
+    s = settle(s, "meeting", 4, MEETING_RUN);
+
+    const peerScooter = [
+      roomFriend("me", 0, 121.5, 25, "小明"),
+      { ...roomFriend("you", 1, 121.6, 25.1, "小華"), mode: "scooter" as const },
+    ];
+    const afterPeer = sessionReducer(s, { type: "roomFriends", friends: peerScooter });
+    expect(afterPeer).not.toBe(s);
+    expect(afterPeer.meeting.friends[1]?.mode).toBe("scooter");
+    expect(afterPeer.meeting.run).toBe(MEETING_RUN);
+    expect(afterPeer.meeting.stale).toBe(true);
+
+    // Repeating the same scooter mode is a no-op
+    expect(sessionReducer(afterPeer, { type: "roomFriends", friends: peerScooter })).toBe(afterPeer);
+
+    // Switching peer back to explicit car is applied, then implicit undefined matches car
+    const peerCar = [
+      roomFriend("me", 0, 121.5, 25, "小明"),
+      { ...roomFriend("you", 1, 121.6, 25.1, "小華"), mode: "car" as const },
+    ];
+    const afterPeerCar = sessionReducer(afterPeer, { type: "roomFriends", friends: peerCar });
+    expect(afterPeerCar).not.toBe(afterPeer);
+    expect(afterPeerCar.meeting.friends[1]?.mode).toBe("car");
+    const peerDefault = [
+      roomFriend("me", 0, 121.5, 25, "小明"),
+      roomFriend("you", 1, 121.6, 25.1, "小華"),
+    ];
+    expect(sessionReducer(afterPeerCar, { type: "roomFriends", friends: peerDefault })).toBe(afterPeerCar);
+
+    // Echoed self mode switch keeps local name/position and updates mode
+    const moved = sessionReducer(s, { type: "moveFriend", id: "me", lng: 121.2, lat: 24.9 });
+    const selfScooter = [
+      { ...roomFriend("me", 0, 121.5, 25, "舊名字"), mode: "scooter" as const },
+      roomFriend("you", 1, 121.6, 25.1, "小華"),
+    ];
+    const afterSelf = sessionReducer(moved, { type: "roomFriends", friends: selfScooter });
+    expect(afterSelf).not.toBe(moved);
+    expect(afterSelf.meeting.friends[0]).toMatchObject({
+      id: "me",
+      name: "小明",
+      lng: 121.2,
+      lat: 24.9,
+      mode: "scooter",
+    });
+    expect(afterSelf.meeting.run).toBe(MEETING_RUN);
+    expect(afterSelf.meeting.stale).toBe(true);
+  });
+
+  it("applies peer and echoed self placement flips in roomFriends", () => {
+    let { session: s } = entered();
+    s = settle(s, "meeting", 4, MEETING_RUN);
+
+    // Default placed (undefined) matches explicit placed: true
+    const explicitPlaced = [
+      { ...roomFriend("me", 0, 121.5, 25, "小明"), placed: true },
+      { ...roomFriend("you", 1, 121.6, 25.1, "小華"), placed: true },
+    ];
+    expect(sessionReducer(s, { type: "roomFriends", friends: explicitPlaced })).toBe(s);
+
+    // Peer unplaced drops placed count below 2 and invalidates the run
+    const peerUnplaced = [
+      roomFriend("me", 0, 121.5, 25, "小明"),
+      { ...roomFriend("you", 1, 121.6, 25.1, "小華"), placed: false },
+    ];
+    const afterPeerUnplaced = sessionReducer(s, { type: "roomFriends", friends: peerUnplaced });
+    expect(afterPeerUnplaced).not.toBe(s);
+    expect(afterPeerUnplaced.meeting.friends[1]?.placed).toBe(false);
+    expectInvalidated(afterPeerUnplaced.meeting);
+
+    // Peer re-placed is applied
+    const afterPeerReplaced = sessionReducer(afterPeerUnplaced, { type: "roomFriends", friends: explicitPlaced });
+    expect(afterPeerReplaced).not.toBe(afterPeerUnplaced);
+    expect(afterPeerReplaced.meeting.friends[1]?.placed).toBe(true);
+
+    // Echoed self unplaced flip is applied and keeps local name/position
+    const moved = sessionReducer(s, { type: "moveFriend", id: "me", lng: 121.2, lat: 24.9 });
+    const selfUnplaced = [
+      { ...roomFriend("me", 0, 121.5, 25, "舊名字"), placed: false },
+      roomFriend("you", 1, 121.6, 25.1, "小華"),
+    ];
+    const afterSelfUnplaced = sessionReducer(moved, { type: "roomFriends", friends: selfUnplaced });
+    expect(afterSelfUnplaced).not.toBe(moved);
+    expect(afterSelfUnplaced.meeting.friends[0]).toMatchObject({
+      id: "me",
+      name: "小明",
+      lng: 121.2,
+      lat: 24.9,
+      placed: false,
+    });
+    expectInvalidated(afterSelfUnplaced.meeting);
+
+    // Echoed self re-placed flip is applied
+    const selfReplaced = [
+      { ...roomFriend("me", 0, 121.5, 25, "舊名字"), placed: true },
+      roomFriend("you", 1, 121.6, 25.1, "小華"),
+    ];
+    const afterSelfReplaced = sessionReducer(afterSelfUnplaced, { type: "roomFriends", friends: selfReplaced });
+    expect(afterSelfReplaced).not.toBe(afterSelfUnplaced);
+    expect(afterSelfReplaced.meeting.friends[0]).toMatchObject({
+      id: "me",
+      name: "小明",
+      lng: 121.2,
+      lat: 24.9,
+      placed: true,
+    });
+  });
 });
 
 describe("loadDemo", () => {

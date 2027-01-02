@@ -21,54 +21,144 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import hmac
 import json
 import logging
-import math
 import os
-import re
 import secrets
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlparse
 
 from fastapi import FastAPI, WebSocket
 from starlette.websockets import WebSocketDisconnect
 
-from app.coverage import MAX_LAT, MAX_LNG, MIN_LAT, MIN_LNG, contains
 from app.ratelimit import SlidingWindowLimiter, client_ip
+from app.room_protocol import (
+    DEFAULT_LAT,
+    DEFAULT_LNG,
+    FRIEND_COLORS,
+    LETTERS,
+    LOCATION_MODES,
+    MAX_FRIENDS,
+    MAX_MESSAGE_CHARS,
+    MSG_BAD,
+    MSG_BAD_MODE,
+    MSG_BAD_ORIGIN,
+    MSG_CODE,
+    MSG_CODE_LIMIT,
+    MSG_CREATE_LIMIT,
+    MSG_FULL,
+    MSG_HOST_ONLY,
+    MSG_IN_ROOM,
+    MSG_NEED_ROOM,
+    MSG_NO_NEW,
+    MSG_NO_ROOM,
+    MSG_OFF_ISLAND,
+    MSG_PASSWORD,
+    MSG_PASSWORD_LIMIT,
+    MSG_PASSWORD_LONG,
+    MSG_RATE_LIMIT,
+    MSG_ROOMS_FULL,
+    MSG_TOO_BIG,
+    MSG_TOO_MANY_CONNS,
+    NAME_MAX,
+    PASSWORD_MAX,
+    SAME_SPOT_DEG,
+    TRAVEL_MODES,
+    Member,
+    Room,
+    clean_chosen_token,
+    clean_code,
+    clean_location_mode,
+    clean_name,
+    clean_password,
+    clean_password_hash,
+    clean_point,
+    clean_resume_token,
+    clean_travel_mode,
+    dedupe_name,
+    ensure_host,
+    error_payload,
+    format_code,
+    friends_payload,
+    has_point_fields,
+    is_allowed_origin,
+    password_hash_matches,
+    password_hex,
+    place_pin,
+    public_friend,
+    public_friends,
+    room_reply_payload,
+)
+
+__all__ = [
+    "BAD_CODE_WINDOW_S",
+    "BAD_PASSWORD_WINDOW_S",
+    "FRIEND_COLORS",
+    "LETTERS",
+    "LOCATION_MODES",
+    "MAX_BAD_CODE_TRIES",
+    "MAX_BAD_PASSWORD_TRIES",
+    "MAX_CONNECTIONS_PER_IP",
+    "MAX_FRIENDS",
+    "MAX_MESSAGE_CHARS",
+    "MAX_ROOMS",
+    "MAX_ROOM_CREATES_PER_IP",
+    "MAX_WS_MSGS_PER_S",
+    "MSG_BAD",
+    "MSG_BAD_MODE",
+    "MSG_BAD_ORIGIN",
+    "MSG_CODE",
+    "MSG_CODE_LIMIT",
+    "MSG_CREATE_LIMIT",
+    "MSG_FULL",
+    "MSG_HOST_ONLY",
+    "MSG_IN_ROOM",
+    "MSG_NEED_ROOM",
+    "MSG_NO_NEW",
+    "MSG_NO_ROOM",
+    "MSG_OFF_ISLAND",
+    "MSG_PASSWORD",
+    "MSG_PASSWORD_LIMIT",
+    "MSG_PASSWORD_LONG",
+    "MSG_RATE_LIMIT",
+    "MSG_ROOMS_FULL",
+    "MSG_TOO_BIG",
+    "MSG_TOO_MANY_CONNS",
+    "NAME_MAX",
+    "PASSWORD_MAX",
+    "REAP_EVERY_S",
+    "RESUME_GRACE_S",
+    "ROOM_CREATE_WINDOW_S",
+    "ROOM_TTL_S",
+    "STATE_ENV",
+    "TRAVEL_MODES",
+    "UNPLACED_GRACE_S",
+    "Member",
+    "Room",
+    "RoomHub",
+    "app",
+    "clean_code",
+    "clean_name",
+    "clean_password",
+    "clean_point",
+    "dedupe_name",
+    "format_code",
+    "friends_payload",
+    "health",
+    "lifespan",
+    "password_hash_matches",
+    "password_hex",
+    "place_pin",
+    "public_friend",
+    "public_friends",
+    "rooms_ws",
+]
 
 logger = logging.getLogger(__name__)
 
-# Same palette as frontend/src/components/friends.ts. Slot 0 is 朋友A.
-FRIEND_COLORS: tuple[str, ...] = (
-    "#00C3D0",
-    "#6155F5",
-    "#FF2D55",
-    "#FF8D28",
-    "#34C759",
-    "#B02FC2",
-    "#AC7F5E",
-    "#00C0E8",
-    "#00C8B3",
-    "#0088FF",
-    "#2EC4B6",
-    "#E63946",
-    "#8AC926",
-    "#F4A261",
-    "#7209B7",
-    "#4CC9F0",
-    "#F9C74F",
-    "#52B788",
-    "#577590",
-    "#E76F51",
-)
-LETTERS = "ABCDEFGHIJKLMNOPQRST"
-MAX_FRIENDS = 20
 MAX_ROOMS = 500
 MAX_CONNECTIONS_PER_IP = 10
 MAX_ROOM_CREATES_PER_IP = 5
@@ -78,265 +168,13 @@ MAX_BAD_PASSWORD_TRIES = 5
 BAD_PASSWORD_WINDOW_S = 60.0
 MAX_BAD_CODE_TRIES = 15
 BAD_CODE_WINDOW_S = 60.0
-MSG_ROOMS_FULL = "目前房間已滿，請稍後再試"
-MSG_CREATE_LIMIT = "開房太頻繁，請稍後再試"
-MSG_TOO_MANY_CONNS = "連線數已達上限，請先關閉其他分頁"
-MSG_PASSWORD_LIMIT = "密碼嘗試次數過多，請稍後再試"
-MSG_CODE_LIMIT = "查詢房間太頻繁，請稍候再試"
-MSG_RATE_LIMIT = "操作太頻繁，請稍候再試"
-MSG_HOST_ONLY = "只有房主可以切換模式"
-MSG_BAD_MODE = "不支援的位置模式"
-MSG_BAD_ORIGIN = "不允許的連線來源"
-_ALLOWED_ORIGINS = frozenset(
-    {
-        "https://meet.tommypan.com",
-        "https://taiwannetworkroad.tommypan.com",
-    }
-)
-_SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
-LOCATION_MODES = ("free", "gps")
-NAME_MAX = 20
-PASSWORD_MAX = 64
-MAX_MESSAGE_CHARS = 4096
 ROOM_TTL_S = 12 * 60 * 60
 # Keep a dropped seat just long enough for an F5 refresh (1–3s), then clear it quickly.
 # Visitors who never placed a pin disappear even faster.
 RESUME_GRACE_S = 15.0
 UNPLACED_GRACE_S = 8.0
 REAP_EVERY_S = 2.0
-# Seat tokens the browser may choose: URL-safe, long enough not to guess.
-_TOKEN = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
-# Two pins closer than this (degrees, about 30 m) count as the same spot.
-_SAME_SPOT_DEG = 0.0003
 STATE_ENV = "TRN_ROOMS_STATE"
-
-# About a few hundred metres, so pins that join on the same view do not stack.
-_OFFSETS: tuple[tuple[float, float], ...] = (
-    (0.0, 0.0),
-    (0.008, 0.004),
-    (-0.008, 0.004),
-    (0.008, -0.004),
-    (-0.008, -0.004),
-    (0.016, 0.0),
-    (-0.016, 0.0),
-    (0.0, 0.008),
-    (0.0, -0.008),
-    (0.016, 0.008),
-    (-0.016, 0.008),
-    (0.016, -0.008),
-    (-0.016, -0.008),
-    (0.024, 0.0),
-    (-0.024, 0.0),
-    (0.0, 0.016),
-    (0.0, -0.016),
-    (0.024, 0.008),
-    (-0.024, 0.008),
-    (0.008, 0.016),
-)
-
-MSG_BAD = "無法讀取這則訊息"
-MSG_TOO_BIG = "訊息太大"
-MSG_CODE = "房間代碼要 4 位數字"
-MSG_NO_ROOM = "沒有這個房間"
-MSG_PASSWORD = "密碼不對"
-MSG_PASSWORD_LONG = "密碼太長"
-MSG_FULL = "這個房間已經有 20 位朋友"
-MSG_IN_ROOM = "你已經在房間裡"
-MSG_NEED_ROOM = "請先加入房間"
-MSG_OFF_ISLAND = "不在台灣本島，不能選"
-MSG_NO_NEW = "現在開不了新房間"
-
-
-def format_code(number: int) -> str:
-    return f"{number:04d}"
-
-
-def clean_password(value: object) -> str | None:
-    """Blank (missing or whitespace) means the room is open. None means rejected."""
-    if value is None:
-        return ""
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    if len(text) > PASSWORD_MAX:
-        return None
-    return text
-
-
-def clean_code(value: object) -> str | None:
-    if not isinstance(value, str) or len(value) != 4 or not value.isdigit():
-        return None
-    return value
-
-
-def clean_name(value: object, fallback: str) -> str:
-    if not isinstance(value, str):
-        return fallback
-    text = " ".join(value.split())
-    chars = list(text)
-    if len(chars) > NAME_MAX:
-        return "".join(chars[:NAME_MAX])
-    return text
-
-
-def dedupe_name(base: str, taken: set[str], max_len: int = NAME_MAX) -> str:
-    """Appends the lowest available numeric suffix (2, 3, ...) when `base` is already taken."""
-    if base not in taken:
-        return base
-    n = 2
-    while True:
-        suffix = f" {n}"
-        head = "".join(list(base)[: max(1, max_len - len(suffix))]).rstrip()
-        candidate = f"{head}{suffix}"
-        if candidate not in taken:
-            return candidate
-        n += 1
-
-
-def _number(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    return float(value)
-
-
-def clean_point(payload: object) -> tuple[float, float] | None:
-    if not isinstance(payload, dict):
-        return None
-    lng = _number(payload.get("lng"))
-    lat = _number(payload.get("lat"))
-    if lng is None or lat is None or not contains(lng, lat):
-        return None
-    return lng, lat
-
-
-def place_pin(lng: float, lat: float, slot: int) -> tuple[float, float]:
-    """Nudge a shared starting point so two friends are not on the same pixel."""
-    dlng, dlat = _OFFSETS[slot]
-    lng = min(MAX_LNG, max(MIN_LNG, lng + dlng))
-    lat = min(MAX_LAT, max(MIN_LAT, lat + dlat))
-    return lng, lat
-
-
-def _password_digest(password: str) -> bytes:
-    return hashlib.sha256(password.encode("utf-8")).digest()
-
-
-def _password_hex(password: str) -> str:
-    return "" if password == "" else _password_digest(password).hex()
-
-
-def password_matches(stored: str, given: str) -> bool:
-    if stored == "":
-        return True
-    return hmac.compare_digest(_password_digest(stored), _password_digest(given))
-
-
-def password_hash_matches(stored_hash: str, given: str) -> bool:
-    if stored_hash == "":
-        return True
-    return hmac.compare_digest(stored_hash, _password_hex(given))
-
-
-def _is_allowed_origin(origin: str | None) -> bool:
-    if not origin:
-        return True
-    extra = os.environ.get("TRN_ALLOWED_ORIGINS", "")
-    allowed = _ALLOWED_ORIGINS | {item.strip() for item in extra.split(",") if item.strip()}
-    if origin in allowed:
-        return True
-    try:
-        parsed = urlparse(origin)
-    except ValueError:
-        return False
-    return parsed.scheme in {"http", "https"} and parsed.hostname in {"localhost", "127.0.0.1"}
-
-
-@dataclass
-class Member:
-    member_id: str
-    slot: int
-    name: str
-    color: str
-    lng: float
-    lat: float
-    placed: bool
-    ws: Any
-    # Secret. Only the member's own socket ever sees it.
-    resume: str = ""
-    # When the socket dropped without "leave". None while connected.
-    away_since: float | None = None
-    travel_mode: str = "car"
-
-
-@dataclass
-class Room:
-    code: str
-    password_hash: str
-    members: dict[str, Member] = field(default_factory=dict)
-    by_ws: dict[int, str] = field(default_factory=dict)
-    touched: float = 0.0
-    host_id: str = ""
-    location_mode: str = "free"
-
-
-TRAVEL_MODES = frozenset({"car", "scooter"})
-
-
-def _clean_travel_mode(value: object) -> str | None:
-    if value is None:
-        return "car"
-    if isinstance(value, str) and value in TRAVEL_MODES:
-        return value
-    return None
-
-
-def _clean_location_mode(value: object) -> str | None:
-    if value is None:
-        return "free"
-    if isinstance(value, str) and value in LOCATION_MODES:
-        return value
-    return None
-
-
-def _ensure_host(room: Room) -> None:
-    if room.host_id and room.host_id in room.members:
-        return
-    if not room.members:
-        room.host_id = ""
-        return
-    room.host_id = min(room.members.values(), key=lambda m: (m.slot, m.member_id)).member_id
-
-
-def friends_payload(room: Room) -> dict[str, Any]:
-    _ensure_host(room)
-    return {
-        "op": "friends",
-        "friends": public_friends(room),
-        "host_id": room.host_id,
-        "location_mode": room.location_mode,
-    }
-
-
-def public_friend(member: Member) -> dict[str, Any]:
-    return {
-        "id": member.member_id,
-        "slot": member.slot,
-        "name": member.name,
-        "color": member.color,
-        "lng": member.lng,
-        "lat": member.lat,
-        "placed": member.placed,
-        # False while the seat waits for its browser to come back.
-        "online": member.away_since is None,
-        "mode": member.travel_mode,
-    }
-
-
-def public_friends(room: Room) -> list[dict[str, Any]]:
-    members = sorted(room.members.values(), key=lambda member: (member.slot, member.member_id))
-    return [public_friend(member) for member in members]
 
 
 class RoomHub:
@@ -365,6 +203,25 @@ class RoomHub:
         self._create_limiter = SlidingWindowLimiter(MAX_ROOM_CREATES_PER_IP, ROOM_CREATE_WINDOW_S, clock=now)
         self._bad_pw_limiter = SlidingWindowLimiter(MAX_BAD_PASSWORD_TRIES, BAD_PASSWORD_WINDOW_S, clock=now)
         self._bad_code_limiter = SlidingWindowLimiter(MAX_BAD_CODE_TRIES, BAD_CODE_WINDOW_S, clock=now)
+
+    def open_connection(self, ip: str, ws: Any) -> bool:
+        """Register a socket for per-IP rate limiting. Returns False if the IP is at capacity."""
+        if self._ip_conns.get(ip, 0) >= MAX_CONNECTIONS_PER_IP:
+            return False
+        self._ip_conns[ip] = self._ip_conns.get(ip, 0) + 1
+        self._ws_ip[id(ws)] = ip
+        return True
+
+    def close_connection(self, ws: Any) -> None:
+        """Unregister a socket previously registered via open_connection."""
+        ip = self._ws_ip.pop(id(ws), None)
+        if ip is None:
+            return
+        remaining = self._ip_conns.get(ip, 1) - 1
+        if remaining <= 0:
+            self._ip_conns.pop(ip, None)
+        else:
+            self._ip_conns[ip] = remaining
 
     def sweep(self) -> None:
         expired = [code for code, room in self.rooms.items() if self.now() - room.touched > self.ttl_s]
@@ -456,7 +313,7 @@ class RoomHub:
         chosen = dedupe_name(chosen, taken)
         if point is None:
             # Not placed yet: a default spot, nudged per seat so two new pins are not on one pixel.
-            lng, lat = place_pin(121.5654, 25.033, slot)
+            lng, lat = place_pin(DEFAULT_LNG, DEFAULT_LAT, slot)
             placed = False
         elif self._spot_taken(room, point):
             lng, lat = place_pin(point[0], point[1], slot)
@@ -486,17 +343,10 @@ class RoomHub:
     def _spot_taken(room: Room, point: tuple[float, float]) -> bool:
         return any(
             member.placed
-            and abs(member.lng - point[0]) < _SAME_SPOT_DEG
-            and abs(member.lat - point[1]) < _SAME_SPOT_DEG
+            and abs(member.lng - point[0]) < SAME_SPOT_DEG
+            and abs(member.lat - point[1]) < SAME_SPOT_DEG
             for member in room.members.values()
         )
-
-    @staticmethod
-    def _chosen_token(value: object) -> str | None:
-        """A seat token the browser picked, or None to let the server pick one."""
-        if isinstance(value, str) and _TOKEN.match(value):
-            return value
-        return None
 
     def _token_in_use(self, token: str) -> bool:
         return any(
@@ -506,10 +356,11 @@ class RoomHub:
         )
 
     def _resumable(self, room: Room, token: object) -> Member | None:
-        if not isinstance(token, str) or token == "" or len(token) > 64:
+        cleaned = clean_resume_token(token)
+        if cleaned is None:
             return None
         for member in room.members.values():
-            if hmac.compare_digest(member.resume.encode(), token.encode()):
+            if hmac.compare_digest(member.resume.encode(), cleaned.encode()):
                 return member
         return None
 
@@ -529,108 +380,97 @@ class RoomHub:
         self.socket_room[id(ws)] = room.code
         room.touched = self.now()
 
-    def _room_reply(self, room: Room, member: Member) -> dict[str, Any]:
-        _ensure_host(room)
-        return {
-            "op": "room",
-            "code": room.code,
-            "self_id": member.member_id,
-            "resume": member.resume,
-            "friends": public_friends(room),
-            "host_id": room.host_id,
-            "location_mode": room.location_mode,
-        }
-
     async def create(self, ws: Any, msg: dict[str, Any]) -> None:
         if id(ws) in self.socket_room:
-            await self._send(ws, {"op": "error", "message": MSG_IN_ROOM})
+            await self._send(ws, error_payload(MSG_IN_ROOM))
             return
-        self.sweep()
         await self.reap()
         if len(self.rooms) >= self.max_rooms:
-            await self._send(ws, {"op": "error", "message": MSG_ROOMS_FULL})
+            await self._send(ws, error_payload(MSG_ROOMS_FULL))
             return
         ip = self._ws_ip.get(id(ws))
         if ip is not None:
             allowed, _retry = self._create_limiter.allow(ip)
             if not allowed:
-                await self._send(ws, {"op": "error", "message": MSG_CREATE_LIMIT})
+                await self._send(ws, error_payload(MSG_CREATE_LIMIT))
                 return
         password = clean_password(msg.get("password", ""))
         if password is None:
-            await self._send(ws, {"op": "error", "message": MSG_PASSWORD_LONG})
+            await self._send(ws, error_payload(MSG_PASSWORD_LONG))
             return
-        location_mode = _clean_location_mode(msg.get("location_mode"))
+        location_mode = clean_location_mode(msg.get("location_mode"))
         if location_mode is None:
-            await self._send(ws, {"op": "error", "message": MSG_BAD_MODE})
+            await self._send(ws, error_payload(MSG_BAD_MODE))
             return
         point = clean_point(msg)
-        if point is None and "lng" in msg:
-            await self._send(ws, {"op": "error", "message": MSG_OFF_ISLAND})
+        if point is None and has_point_fields(msg):
+            await self._send(ws, error_payload(MSG_OFF_ISLAND))
             return
         code = self._new_code()
         if code is None:
-            await self._send(ws, {"op": "error", "message": MSG_NO_NEW})
+            await self._send(ws, error_payload(MSG_NO_NEW))
             return
-        token = self._chosen_token(msg.get("resume"))
+        token = clean_chosen_token(msg.get("resume"))
         if token is not None and self._token_in_use(token):
             token = None
         room = Room(
             code=code,
-            password_hash=_password_hex(password),
+            password_hash=password_hex(password),
             touched=self.now(),
             location_mode=location_mode,
         )
         self.rooms[code] = room
         member = self._add_member(room, ws, msg.get("name"), point, token)
         room.host_id = member.member_id
-        await self._send(ws, self._room_reply(room, member))
+        await self._send(ws, room_reply_payload(room, member))
 
     async def join(self, ws: Any, msg: dict[str, Any]) -> None:
         if id(ws) in self.socket_room:
-            await self._send(ws, {"op": "error", "message": MSG_IN_ROOM})
+            await self._send(ws, error_payload(MSG_IN_ROOM))
             return
-        self.sweep()
         await self.reap()
         code = clean_code(msg.get("code"))
         if code is None:
-            await self._send(ws, {"op": "error", "message": MSG_CODE})
+            await self._send(ws, error_payload(MSG_CODE))
             return
         room = self.rooms.get(code)
         ip = self._ws_ip.get(id(ws), "unknown")
         if room is None:
             allowed, _retry = self._bad_code_limiter.allow(ip)
-            await self._send(ws, {"op": "error", "message": MSG_NO_ROOM if allowed else MSG_CODE_LIMIT})
+            await self._send(ws, error_payload(MSG_NO_ROOM if allowed else MSG_CODE_LIMIT))
             return
         password = clean_password(msg.get("password", ""))
         if password is None:
-            await self._send(ws, {"op": "error", "message": MSG_PASSWORD_LONG})
+            await self._send(ws, error_payload(MSG_PASSWORD_LONG))
             return
         if room.password_hash != "":
             pw_key = f"{ip}:{code}"
             limited, _retry = self._bad_pw_limiter.is_limited(pw_key)
             if limited:
-                await self._send(ws, {"op": "error", "message": MSG_PASSWORD_LIMIT})
+                await self._send(ws, error_payload(MSG_PASSWORD_LIMIT))
                 return
             if not password_hash_matches(room.password_hash, password):
                 allowed, _retry = self._bad_pw_limiter.allow(pw_key)
                 err = MSG_PASSWORD if allowed else MSG_PASSWORD_LIMIT
-                await self._send(ws, {"op": "error", "message": err})
+                await self._send(ws, error_payload(err))
                 return
         point = clean_point(msg)
+        if point is None and has_point_fields(msg):
+            await self._send(ws, error_payload(MSG_OFF_ISLAND))
+            return
         member = self._resumable(room, msg.get("resume"))
         if member is not None:
             self._rebind(room, member, ws, point)
         else:
             if len(room.members) >= MAX_FRIENDS:
-                await self._send(ws, {"op": "error", "message": MSG_FULL})
+                await self._send(ws, error_payload(MSG_FULL))
                 return
             # The browser's own token: a second join racing this one finds this seat.
-            token = self._chosen_token(msg.get("resume"))
+            token = clean_chosen_token(msg.get("resume"))
             if token is not None and self._token_in_use(token):
                 token = None
             member = self._add_member(room, ws, msg.get("name"), point, token)
-        await self._send(ws, self._room_reply(room, member))
+        await self._send(ws, room_reply_payload(room, member))
         await self._broadcast(
             room,
             friends_payload(room),
@@ -640,12 +480,12 @@ class RoomHub:
     async def move(self, ws: Any, msg: dict[str, Any]) -> None:
         found = self._room_of(ws)
         if found is None:
-            await self._send(ws, {"op": "error", "message": MSG_NEED_ROOM})
+            await self._send(ws, error_payload(MSG_NEED_ROOM))
             return
         room, member = found
         point = clean_point(msg)
         if point is None:
-            await self._send(ws, {"op": "error", "message": MSG_OFF_ISLAND})
+            await self._send(ws, error_payload(MSG_OFF_ISLAND))
             return
         # The socket owns the pin. A friend id in the message is ignored.
         member.lng, member.lat = point
@@ -660,7 +500,7 @@ class RoomHub:
     async def rename(self, ws: Any, msg: dict[str, Any]) -> None:
         found = self._room_of(ws)
         if found is None:
-            await self._send(ws, {"op": "error", "message": MSG_NEED_ROOM})
+            await self._send(ws, error_payload(MSG_NEED_ROOM))
             return
         room, member = found
         requested = clean_name(msg.get("name"), member.name)
@@ -680,16 +520,16 @@ class RoomHub:
     async def set_mode(self, ws: Any, msg: dict[str, Any]) -> None:
         found = self._room_of(ws)
         if found is None:
-            await self._send(ws, {"op": "error", "message": MSG_NEED_ROOM})
+            await self._send(ws, error_payload(MSG_NEED_ROOM))
             return
         room, member = found
-        _ensure_host(room)
+        ensure_host(room)
         if member.member_id != room.host_id:
-            await self._send(ws, {"op": "error", "message": MSG_HOST_ONLY})
+            await self._send(ws, error_payload(MSG_HOST_ONLY))
             return
-        mode = _clean_location_mode(msg.get("location_mode"))
+        mode = clean_location_mode(msg.get("location_mode"))
         if mode is None or msg.get("location_mode") is None:
-            await self._send(ws, {"op": "error", "message": MSG_BAD_MODE})
+            await self._send(ws, error_payload(MSG_BAD_MODE))
             return
         room.location_mode = mode
         room.touched = self.now()
@@ -698,12 +538,12 @@ class RoomHub:
     async def set_travel_mode(self, ws: Any, msg: dict[str, Any]) -> None:
         found = self._room_of(ws)
         if found is None:
-            await self._send(ws, {"op": "error", "message": MSG_NEED_ROOM})
+            await self._send(ws, error_payload(MSG_NEED_ROOM))
             return
         room, member = found
-        mode = _clean_travel_mode(msg.get("mode"))
+        mode = clean_travel_mode(msg.get("mode"))
         if mode is None or msg.get("mode") is None:
-            await self._send(ws, {"op": "error", "message": MSG_BAD_MODE})
+            await self._send(ws, error_payload(MSG_BAD_MODE))
             return
         member.travel_mode = mode
         room.touched = self.now()
@@ -747,7 +587,7 @@ class RoomHub:
 
     async def handle(self, ws: Any, msg: object) -> None:
         if not isinstance(msg, dict):
-            await self._send(ws, {"op": "error", "message": MSG_BAD})
+            await self._send(ws, error_payload(MSG_BAD))
             return
         op = msg.get("op")
         if op == "create":
@@ -768,8 +608,7 @@ class RoomHub:
             # The browser checks the line is still alive (a sleeping tab may not notice a drop).
             await self._send(ws, {"op": "pong", "in_room": self._room_of(ws) is not None})
         else:
-            await self._send(ws, {"op": "error", "message": MSG_BAD})
-
+            await self._send(ws, error_payload(MSG_BAD))
 
     def snapshot(self) -> dict[str, Any]:
         """Rooms as JSON. Times are ages, because the clock is monotonic and restarts."""
@@ -811,20 +650,21 @@ class RoomHub:
         now = self.now()
         for item in data["rooms"]:
             try:
+                if not isinstance(item, dict):
+                    continue
                 code = clean_code(item["code"])
                 if "password_hash" in item:
-                    raw_hash = item["password_hash"]
-                    if not isinstance(raw_hash, str) or (raw_hash != "" and not _SHA256_HEX.match(raw_hash)):
+                    password_hash = clean_password_hash(item["password_hash"])
+                    if password_hash is None:
                         continue
-                    password_hash = raw_hash
                 else:
                     password = clean_password(item["password"])
                     if password is None:
                         continue
-                    password_hash = _password_hex(password)
+                    password_hash = password_hex(password)
                 if code is None or code in self.rooms:
                     continue
-                room_mode = _clean_location_mode(item.get("location_mode")) or "free"
+                room_mode = clean_location_mode(item.get("location_mode")) or "free"
                 host_id = item.get("host_id") if isinstance(item.get("host_id"), str) else ""
                 room = Room(
                     code=code,
@@ -834,9 +674,14 @@ class RoomHub:
                     location_mode=room_mode,
                 )
                 for raw in item["members"][:MAX_FRIENDS]:
-                    slot = int(raw["slot"])
-                    resume = str(raw["resume"])
-                    if not 0 <= slot < MAX_FRIENDS or not resume:
+                    if not isinstance(raw, dict):
+                        continue
+                    raw_slot = raw["slot"]
+                    if isinstance(raw_slot, bool) or not isinstance(raw_slot, int):
+                        continue
+                    resume = clean_resume_token(raw.get("resume"))
+                    point = clean_point(raw)
+                    if not 0 <= raw_slot < MAX_FRIENDS or resume is None or point is None:
                         continue
                     away_s = float(raw.get("away_s", 0.0))
                     placed = bool(raw["placed"])
@@ -845,20 +690,20 @@ class RoomHub:
                         continue
                     member = Member(
                         member_id=str(raw["id"]),
-                        slot=slot,
-                        name=clean_name(raw["name"], f"朋友{LETTERS[slot]}"),
-                        color=FRIEND_COLORS[slot],
-                        lng=float(raw["lng"]),
-                        lat=float(raw["lat"]),
+                        slot=raw_slot,
+                        name=clean_name(raw["name"], f"朋友{LETTERS[raw_slot]}"),
+                        color=FRIEND_COLORS[raw_slot],
+                        lng=point[0],
+                        lat=point[1],
                         placed=placed,
                         ws=None,
                         resume=resume,
                         away_since=now - away_s,
-                        travel_mode=_clean_travel_mode(raw.get("mode")) or "car",
+                        travel_mode=clean_travel_mode(raw.get("mode")) or "car",
                     )
                     room.members[member.member_id] = member
                 if room.members:
-                    _ensure_host(room)
+                    ensure_host(room)
                     self.rooms[code] = room
             except (KeyError, TypeError, ValueError):
                 continue
@@ -924,43 +769,36 @@ def health() -> dict[str, bool]:
 @app.websocket("/rooms/ws")
 async def rooms_ws(websocket: WebSocket) -> None:
     origin = websocket.headers.get("origin")
-    if not _is_allowed_origin(origin):
+    if not is_allowed_origin(origin, os.environ.get("TRN_ALLOWED_ORIGINS", "")):
         await websocket.close(code=1008, reason=MSG_BAD_ORIGIN)
         return
     hub: RoomHub = websocket.app.state.hub
     ip = client_ip(websocket.headers, websocket.client.host if websocket.client else None)
-    if hub._ip_conns.get(ip, 0) >= MAX_CONNECTIONS_PER_IP:
+    if not hub.open_connection(ip, websocket):
         await websocket.accept()
-        await websocket.send_json({"op": "error", "message": MSG_TOO_MANY_CONNS})
+        await websocket.send_json(error_payload(MSG_TOO_MANY_CONNS))
         await websocket.close(code=1008)
         return
-    await websocket.accept()
-    hub._ip_conns[ip] = hub._ip_conns.get(ip, 0) + 1
-    hub._ws_ip[id(websocket)] = ip
     msg_limiter = SlidingWindowLimiter(MAX_WS_MSGS_PER_S, 1.0)
     try:
+        await websocket.accept()
         while True:
             raw = await websocket.receive_text()
             if len(raw) > MAX_MESSAGE_CHARS:
-                await websocket.send_json({"op": "error", "message": MSG_TOO_BIG})
+                await websocket.send_json(error_payload(MSG_TOO_BIG))
                 continue
             allowed, _retry = msg_limiter.allow("ws")
             if not allowed:
-                await websocket.send_json({"op": "error", "message": MSG_RATE_LIMIT})
+                await websocket.send_json(error_payload(MSG_RATE_LIMIT))
                 continue
             try:
                 msg = json.loads(raw)
             except json.JSONDecodeError:
-                await websocket.send_json({"op": "error", "message": MSG_BAD})
+                await websocket.send_json(error_payload(MSG_BAD))
                 continue
             await hub.handle(websocket, msg)
     except WebSocketDisconnect:
         pass
     finally:
         await hub.disconnect(websocket)
-        hub._ws_ip.pop(id(websocket), None)
-        remaining = hub._ip_conns.get(ip, 1) - 1
-        if remaining <= 0:
-            hub._ip_conns.pop(ip, None)
-        else:
-            hub._ip_conns[ip] = remaining
+        hub.close_connection(websocket)

@@ -1446,14 +1446,14 @@ describe("App", () => {
   });
 
   it("says when no shop in the chosen kinds is reachable", async () => {
-    fakeApi.solve.mockResolvedValue({ status: "no_shop", message: "這幾類沒有大家都開得到的店" });
+    fakeApi.solve.mockResolvedValue({ status: "no_shop", message: "這幾類沒有大家都到得了的店" });
     const user = userEvent.setup();
     render(<App />);
     await addTwoFriends(user);
     await chooseRestaurant(user);
     await user.click(screen.getByRole("button", { name: "找集合點" }));
 
-    expect((await screen.findByRole("alert")).textContent).toContain("這幾類沒有大家都開得到的店");
+    expect((await screen.findByRole("alert")).textContent).toContain("這幾類沒有大家都到得了的店");
     expect(screen.queryByRole("list", { name: "折衷推薦的店" })).toBeNull();
   });
 
@@ -1598,7 +1598,8 @@ describe("App", () => {
     await screen.findByRole("heading", { name: /^目的地：/ });
 
     const expectedHref = "https://www.google.com/maps/search/?api=1&query=25.04,121.55";
-    expect(screen.getByRole("link", { name: "Google 地圖導航" }).getAttribute("href")).toBe(expectedHref);
+    const expectedNavHref = "https://www.google.com/maps/dir/?api=1&destination=25.04,121.55&travelmode=driving";
+    expect(screen.getByRole("link", { name: "Google 地圖導航" }).getAttribute("href")).toBe(expectedNavHref);
     expect(mapState.props?.pointLabel?.href).toBe(expectedHref);
 
     // Changing the destination while stale keeps the solved place name on the stale result.
@@ -1620,7 +1621,8 @@ describe("App", () => {
     await screen.findByRole("heading", { name: /^目的地：/ });
 
     const coordHref = "https://www.google.com/maps/search/?api=1&query=25.04,121.55";
-    expect(screen.getByRole("link", { name: "Google 地圖導航" }).getAttribute("href")).toBe(coordHref);
+    const coordNavHref = "https://www.google.com/maps/dir/?api=1&destination=25.04,121.55&travelmode=driving";
+    expect(screen.getByRole("link", { name: "Google 地圖導航" }).getAttribute("href")).toBe(coordNavHref);
     expect(mapState.props?.pointLabel?.href).toBe(coordHref);
   });
 
@@ -1699,6 +1701,36 @@ describe("App", () => {
     await user.click(screen.getByRole("button", { name: "咖啡廳" }));
     expect(fakeApi.solve).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("button", { name: "查看結果" })).toBeNull();
+  });
+
+  it("displays 總車程 in hero KPI and re-solves directly when toggling 公平 / 省時 in result view", async () => {
+    fakeApi.solve.mockImplementation((req: SolveRequest) => {
+      const ok = solveOk(req);
+      ok.run_id = `run-${req.objective}`;
+      ok.total_duration_s = 1320;
+      ok.max_duration_s = 600;
+      ok.friends = ok.friends.map((f, idx) => ({ ...f, duration_s: idx === 0 ? 300 : idx === 1 ? 420 : 600 }));
+      return Promise.resolve(ok);
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await clickMap(user, 121.52, 25.05);
+    await clickMap(user, 121.53, 25.06);
+    await clickMap(user, 121.54, 25.07);
+    await chooseRestaurant(user);
+    await user.click(screen.getByRole("button", { name: "找集合點" }));
+
+    expect(await screen.findByRole("heading", { name: /^集合點：/ })).toBeTruthy();
+    expect(document.querySelector(".result-hero__summary")?.textContent).toContain("總車程 22 分鐘");
+    expect(document.querySelector(".objective-callout")).toBeNull();
+
+    fakeApi.solve.mockClear();
+    await user.click(screen.getByRole("radio", { name: "省時" }));
+
+    await waitFor(() => expect(fakeApi.solve).toHaveBeenCalledTimes(1));
+    expect((fakeApi.solve.mock.calls[0]![0] as SolveRequest).objective).toBe("min_sum");
+    expect(screen.getByRole("heading", { name: /^集合點：/ })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "省時" }).getAttribute("aria-checked")).toBe("true");
   });
 
   it("on a phone, shows collapsed result peek and keeps PrimaryAction accessible when collapsed in edit view", async () => {
@@ -1815,6 +1847,56 @@ describe("App", () => {
       expect(screen.queryByRole("dialog", { name: "房間" })).toBeNull();
     } finally {
       vi.unstubAllGlobals();
+      window.history.replaceState(null, "", "/");
+      sessionStorage.clear();
+      localStorage.clear();
+    }
+  });
+
+  it("refuses confirming a pending pin in a gps-only room", async () => {
+    FakeRoomSocket.instances = [];
+    vi.stubGlobal(
+      "WebSocket",
+      vi.fn(function WebSocket() {
+        return new FakeRoomSocket();
+      }),
+    );
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+
+      const inspector = screen.getByRole("complementary", { name: "控制面板" });
+      await user.click(within(inspector).getByRole("button", { name: "房間" }));
+      const joinDialog = screen.getByRole("dialog", { name: "房間" });
+      await user.type(within(joinDialog).getByLabelText("房間代碼"), "2468");
+      await user.click(within(joinDialog).getByRole("button", { name: "加入房間" }));
+      await waitFor(() => expect(FakeRoomSocket.instances).toHaveLength(1));
+
+      const friends = [
+        { id: "f1", slot: 0, name: "小明", color: "#00E5FF", lng: 121.51, lat: 25.03 },
+        { id: "f2", slot: 1, name: "阿華", color: "#FF2BD6", lng: 121.56, lat: 25.05 },
+      ];
+      act(() => {
+        FakeRoomSocket.instances[0]!.serverMessage({
+          op: "room",
+          code: "2468",
+          self_id: "f1",
+          location_mode: "gps",
+          friends,
+        });
+      });
+
+      fakeApi.snapCheck.mockClear();
+      act(() => {
+        mapState.props?.onConfirmPending?.();
+      });
+
+      expect(await screen.findByText("此房間僅限 GPS 定位，請按「用我的位置」")).toBeTruthy();
+      expect(mapState.props?.pending).toBeNull();
+      expect(fakeApi.snapCheck).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+      cleanup();
       window.history.replaceState(null, "", "/");
       sessionStorage.clear();
       localStorage.clear();

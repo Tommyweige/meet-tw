@@ -13,6 +13,7 @@ import {
   type RoomSeatChannel,
   type RoomSeatStorage,
   type RoomTabStorage,
+  type RoomTimerAdapter,
   type RoomUrlSync,
 } from "./roomClient";
 import type { RoomTabState } from "./roomSession";
@@ -152,6 +153,77 @@ function memoryUrlSync(): RoomUrlSync & { paths: string[] } {
     },
   };
   return sync;
+}
+
+interface ScheduledTimer {
+  id: number;
+  fn: () => void;
+  due: number;
+  intervalMs: number | null;
+}
+
+class FakeTimerAdapter implements RoomTimerAdapter {
+  now = 0;
+  private nextId = 1;
+  private readonly timers = new Map<number, ScheduledTimer>();
+
+  get activeTimeouts(): number {
+    let count = 0;
+    for (const timer of this.timers.values()) {
+      if (timer.intervalMs === null) count += 1;
+    }
+    return count;
+  }
+
+  get activeIntervals(): number {
+    let count = 0;
+    for (const timer of this.timers.values()) {
+      if (timer.intervalMs !== null) count += 1;
+    }
+    return count;
+  }
+
+  setTimeout(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
+    const id = this.nextId++;
+    this.timers.set(id, { id, fn, due: this.now + Math.max(0, ms), intervalMs: null });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  }
+
+  clearTimeout(timer: ReturnType<typeof setTimeout>): void {
+    this.timers.delete(timer as unknown as number);
+  }
+
+  setInterval(fn: () => void, ms: number): ReturnType<typeof setInterval> {
+    const id = this.nextId++;
+    this.timers.set(id, { id, fn, due: this.now + Math.max(0, ms), intervalMs: Math.max(0, ms) });
+    return id as unknown as ReturnType<typeof setInterval>;
+  }
+
+  clearInterval(timer: ReturnType<typeof setInterval>): void {
+    this.timers.delete(timer as unknown as number);
+  }
+
+  advanceBy(ms: number): void {
+    const target = this.now + ms;
+    while (true) {
+      let next: ScheduledTimer | null = null;
+      for (const timer of this.timers.values()) {
+        if (timer.due > target) continue;
+        if (next === null || timer.due < next.due || (timer.due === next.due && timer.id < next.id)) {
+          next = timer;
+        }
+      }
+      if (next === null) break;
+      this.now = next.due;
+      if (next.intervalMs === null) {
+        this.timers.delete(next.id);
+      } else {
+        next.due = this.now + next.intervalMs;
+      }
+      next.fn();
+    }
+    this.now = target;
+  }
 }
 
 const FRIEND_A = { id: "f1", slot: 0, name: "小明", color: "#00E5FF", lng: 121.5, lat: 25 };
@@ -587,6 +659,94 @@ describe("RoomClient (framework-free, in-memory adapter)", () => {
     const socket = h.adapter.last();
     socket.open();
     expect(socket.sent[0]).toMatchObject({ op: "join", code: "4321" });
+    h.cleanup();
+  });
+});
+
+describe("RoomClient (fake RoomTimerAdapter, no vi.useFakeTimers)", () => {
+  it("drives reconnect backoff, attempt timeout, ping liveness, visibility probe, and move throttling without global fake timers", () => {
+    const timers = new FakeTimerAdapter();
+    const h = createHarness({
+      timers,
+      now: () => timers.now,
+    });
+
+    h.client.join("1234", "pw", "小明");
+    const first = h.adapter.last();
+    first.open();
+    first.serverMessage({ op: "room", code: "1234", self_id: "f1", resume: "seat-token", friends: [FRIEND_A] });
+
+    // Move throttling flows through the injected RoomTimerAdapter + now clock.
+    h.client.moveIfSelf("f1", 121.51, 25.01);
+    h.client.moveIfSelf("f1", 121.52, 25.02);
+    expect(first.sent.filter((m) => m.op === "move")).toEqual([{ op: "move", lng: 121.51, lat: 25.01 }]);
+    timers.advanceBy(1000);
+    expect(first.sent.filter((m) => m.op === "move")).toEqual([
+      { op: "move", lng: 121.51, lat: 25.01 },
+      { op: "move", lng: 121.52, lat: 25.02 },
+    ]);
+
+    // Periodic ping fires strictly on fake interval ticks.
+    expect(timers.activeIntervals).toBe(1);
+    timers.advanceBy(ROOM_PING_MS - 1000);
+    expect(first.sent.filter((m) => m.op === "ping")).toHaveLength(1);
+
+    // Visibility probe closes a dead socket after 8s with no reply.
+    h.client.handleVisibilityChange("visible");
+    expect(first.sent.filter((m) => m.op === "ping")).toHaveLength(2);
+    timers.advanceBy(7999);
+    expect(first.readyState).toBe(1);
+    timers.advanceBy(1);
+    expect(first.readyState).toBe(3);
+    expect(h.client.getSnapshot().reconnecting).toBe(true);
+
+    // Backoff schedules retry #1 via fake setTimeout.
+    expect(timers.activeTimeouts).toBe(1);
+    timers.advanceBy(ROOM_RETRY_DELAYS_MS[0] - 1);
+    expect(h.adapter.sockets).toHaveLength(1);
+    timers.advanceBy(1);
+    expect(h.adapter.sockets).toHaveLength(2);
+
+    // Hung reconnect attempt times out via fake setTimeout and schedules retry #2.
+    timers.advanceBy(ROOM_ATTEMPT_TIMEOUT_MS + ROOM_RETRY_DELAYS_MS[1]);
+    expect(h.adapter.sockets).toHaveLength(3);
+
+    // Clean disposal cancels all pending timeouts and intervals.
+    h.cleanup();
+    expect(timers.activeTimeouts).toBe(0);
+    expect(timers.activeIntervals).toBe(0);
+  });
+
+  it("closes a silent socket strictly via the fake RoomTimerAdapter and clears missing-room panel via setError", () => {
+    const timers = new FakeTimerAdapter();
+    const h = createHarness({
+      timers,
+      now: () => timers.now,
+    });
+
+    h.client.join("1234", "pw", "小明");
+    const first = h.adapter.last();
+    first.open();
+    first.serverMessage({ op: "room", code: "1234", self_id: "f1", resume: "seat-token", friends: [FRIEND_A] });
+    h.openChanges.length = 0;
+
+    // Last alive at t=0; t=20s, t=40s, t=60s stay open; t=80s (>65s) closes.
+    timers.advanceBy(ROOM_PING_MS * 3);
+    expect(first.readyState).toBe(1);
+    timers.advanceBy(ROOM_PING_MS);
+    expect(first.readyState).toBe(3);
+    expect(h.client.getSnapshot().reconnecting).toBe(true);
+
+    // Server replies with missing-room error during reconnect -> gives up and closes popover.
+    timers.advanceBy(ROOM_RETRY_DELAYS_MS[0]);
+    const second = h.adapter.last();
+    second.open();
+    second.serverMessage({ op: "error", message: MSG_NO_ROOM });
+    expect(h.client.getSnapshot().roomExpired).toBe(true);
+    expect(h.client.getSnapshot().selfId).toBeNull();
+    expect(h.openChanges).toEqual([false]);
+    expect(timers.activeTimeouts).toBe(0);
+    expect(timers.activeIntervals).toBe(0);
     h.cleanup();
   });
 });

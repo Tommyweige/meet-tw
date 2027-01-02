@@ -41,7 +41,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 import shapely
 
 from app.algorithms.dijkstra import Dijkstra
@@ -78,19 +77,24 @@ from app.places.build import (
     load_places,
     locate,
     nearest_places,
-    snap_places_to_nodes,
 )
 from app.places.google_text_search import GoogleProTextSearch
 from app.places.rank import rank_shops
+from app.places.shop_source import (
+    GoogleShopSource,
+    OsmShopSource,
+    ShopQuery,
+    ShopSource,
+)
 from app.run_bundles import (
     COORD_DECIMALS,
-    encode_playback_bundle,
     encode_roads_bundle,
     gzip_bundle,
     playback_arrays,
     playback_payload,
     roads_payload,
 )
+from app.runcodec import encode_playback
 
 MAX_RUNS = 10
 ROAD_SNAP_THRESHOLD_M = 2000.0
@@ -100,7 +104,7 @@ BASE_BUFFER_M = 5000.0
 RETRY_FACTOR = 4
 DATA_SOURCE = "OpenStreetMap 台灣"
 NOTES = ["未考慮轉彎限制", "結果只限分析區域內"]
-NO_SHOP_MESSAGE = "這幾類沒有大家都開得到的店"
+NO_SHOP_MESSAGE = "這幾類沒有大家都到得了的店"
 SHOP_CACHE_MESSAGE = "店家還沒對到道路，請重新執行預處理"
 SHOP_TIE_NOTE = "依規則選出的店，可能有其他同樣公平的店"
 CACHE_FILES = ("nodes.parquet", "edges.parquet", "admin_areas.parquet", "places.parquet",
@@ -137,6 +141,23 @@ class RunNotFoundError(KeyError):
     """Unknown run id, or unknown friend id within a run."""
 
 
+@dataclass(frozen=True)
+class RegionOk:
+    """A region solve completed with a final response payload."""
+
+    response: dict
+
+
+@dataclass(frozen=True)
+class RegionRetry:
+    """A region solve could not connect everyone; retry with a larger region."""
+
+    unreachable: list[str]
+
+
+RegionOutcome = RegionOk | RegionRetry
+
+
 @dataclass
 class _Run:
     run_id: str
@@ -163,12 +184,23 @@ class _Run:
                 )
             return self._traces[friend_id]
 
-    def bundle(self, name: str, build) -> bytes:
+    def bundle(self, name: str, build: Callable[[], bytes]) -> bytes:
         """The cached bundle ``name``, built once by ``build()`` under this run's lock."""
         with self.lock:
             if name not in self._cache:
                 self._cache[name] = build()
             return self._cache[name]
+
+    def gzipped_bundle(self, name: str, build: Callable[[], bytes]) -> bytes:
+        """The gzipped bundle ``name``, reusing cached raw bytes when present."""
+        gz_name = f"{name}.gz"
+        with self.lock:
+            if gz_name not in self._cache:
+                raw = self._cache.get(name)
+                if raw is None:
+                    raw = build()
+                self._cache[gz_name] = gzip_bundle(raw)
+            return self._cache[gz_name]
 
     def rename(self, friends: list[dict]) -> dict:
         """Take ``friends``' names and colours; returns a copy of the updated result."""
@@ -346,16 +378,31 @@ class PlaygroundService:
         if missing:
             raise CacheMissingError(f"missing {', '.join(missing)} in {cache_dir}")
         self.cache_dir = cache_dir
-        self.google_search = google_search
+        self._google_search: GoogleProTextSearch | None = None
         self.graph = RoadGraph.load(cache_dir)
         self.admin_areas = load_admin_areas(cache_dir / "admin_areas.parquet")
         self.places = load_places(cache_dir / "places.parquet")
         cache_match_names(self.places)
+        self._shop_sources: tuple[ShopSource, ...] = (OsmShopSource(self.places),)
+        self.google_search = google_search
         self.meta = json.loads((cache_dir / "meta.json").read_text(encoding="utf-8"))
         self.data_version = str(self.meta.get("pbf_mtime_iso"))
         self._runs: OrderedDict[str, _Run] = OrderedDict()  # run_id (== request key) -> run
         self._lock = threading.RLock()
         warm_up()  # compile before searches run in parallel threads
+
+    @property
+    def google_search(self) -> GoogleProTextSearch | None:
+        return self._google_search
+
+    @google_search.setter
+    def google_search(self, value: GoogleProTextSearch | None) -> None:
+        self._google_search = value
+        self._shop_sources = (
+            (GoogleShopSource(value), OsmShopSource(self.places))
+            if value is not None
+            else (OsmShopSource(self.places),)
+        )
 
     # --- status -----------------------------------------------------------------
 
@@ -412,7 +459,7 @@ class PlaygroundService:
     ) -> list[dict]:
         """Ranked place suggestions, with the county and district of each point."""
         hits = collect_local_suggestions(
-            self.admin_areas, self.places, q, center_lon, center_lat, viewbox, limit=8
+            self.admin_areas, self.places, q, center_lon, center_lat, viewbox
         )[:8]
         return attach_admin(self.admin_areas, hits)
 
@@ -436,7 +483,7 @@ class PlaygroundService:
         ends: list[dict],
         points: list[tuple[float, float]],
         *,
-        on_region: Callable[[Region, SnapOverlay, _RunIndex], tuple[dict | None, list[str]]],
+        on_region: Callable[[Region, SnapOverlay, _RunIndex], RegionOutcome],
         unreachable_result: Callable[[list[str]], dict],
         modes: dict[str, str] | None = None,
         anchor: str | None = None,
@@ -459,10 +506,10 @@ class PlaygroundService:
                 unreachable = cut_off
                 break
             index = _RunIndex(region, overlay)
-            response, retry_unreachable = on_region(region, overlay, index)
-            if response is not None:
-                return response
-            unreachable = retry_unreachable
+            outcome = on_region(region, overlay, index)
+            if isinstance(outcome, RegionOk):
+                return outcome.response
+            unreachable = outcome.unreachable
         return unreachable_result(unreachable)
 
     def solve(
@@ -495,7 +542,7 @@ class PlaygroundService:
 
         def on_region(
             region: Region, overlay: SnapOverlay, index: _RunIndex
-        ) -> tuple[dict | None, list[str]]:
+        ) -> RegionOutcome:
             sources = {f["friend_id"]: overlay.results[f["friend_id"]].node_id for f in friends}
             try:
                 meeting = meeting_from_results(
@@ -507,7 +554,7 @@ class PlaygroundService:
                     distance_fn=lambda _fid, eids, idx=index: idx.path_length_m(eids),
                 )
             except UnreachableFriendsError as exc:
-                return None, exc.friend_ids
+                return RegionRetry(exc.friend_ids)
             if categories:
                 shops = self._fair_shops(
                     region,
@@ -520,12 +567,11 @@ class PlaygroundService:
                     client_ip=client_ip,
                 )
                 if not shops:
-                    return {"status": "no_shop", "message": NO_SHOP_MESSAGE}, []
-                return (
-                    self._store_run(key, friends, region, overlay, index, meeting, shops=shops),
-                    [],
+                    return RegionOk({"status": "no_shop", "message": NO_SHOP_MESSAGE})
+                return RegionOk(
+                    self._store_run(key, friends, region, overlay, index, meeting, shops=shops)
                 )
-            return self._store_run(key, friends, region, overlay, index, meeting), []
+            return RegionOk(self._store_run(key, friends, region, overlay, index, meeting))
 
         return self._solve_in_regions(
             friends,
@@ -534,7 +580,7 @@ class PlaygroundService:
             unreachable_result=lambda ids: {
                 "status": "unreachable",
                 "friend_ids": ids,
-                "message": _quote_names([names[f] for f in ids]) + "所在位置無法開車到達其他人",
+                "message": _quote_names([names[f] for f in ids]) + "所在位置無法到達其他人",
             },
             modes=modes,
         )
@@ -563,7 +609,7 @@ class PlaygroundService:
 
         def on_region(
             region: Region, overlay: SnapOverlay, index: _RunIndex
-        ) -> tuple[dict | None, list[str]]:
+        ) -> RegionOutcome:
             dst_node = overlay.results[DESTINATION_ID].node_id
             results = index.search(
                 {fid: overlay.results[fid].node_id for fid in names},
@@ -572,7 +618,7 @@ class PlaygroundService:
             )
             unreachable = [fid for fid, res in results.items() if not res.reaches(dst_node)]
             if unreachable:
-                return None, unreachable
+                return RegionRetry(unreachable)
             per_friend = {}
             for fid, res in results.items():
                 path_nodes, edge_ids, duration_s = res.path(dst_node)
@@ -600,7 +646,7 @@ class PlaygroundService:
                 metric="duration_s",
             )
             snap = overlay.results[DESTINATION_ID]
-            return (
+            return RegionOk(
                 self._store_run(
                     key,
                     friends,
@@ -609,8 +655,7 @@ class PlaygroundService:
                     index,
                     meeting,
                     (snap.snapped_lon, snap.snapped_lat),
-                ),
-                [],
+                )
             )
 
         return self._solve_in_regions(
@@ -620,7 +665,7 @@ class PlaygroundService:
             unreachable_result=lambda ids: {
                 "status": "unreachable",
                 "friend_ids": ids,
-                "message": _quote_names([names[f] for f in ids]) + "所在位置無法開車到達目的地",
+                "message": _quote_names([names[f] for f in ids]) + "所在位置無法到達目的地",
             },
             modes=modes,
             anchor=DESTINATION_ID,
@@ -694,13 +739,13 @@ class PlaygroundService:
 
         def on_region(
             region: Region, overlay: SnapOverlay, index: _RunIndex
-        ) -> tuple[dict | None, list[str]]:
+        ) -> RegionOutcome:
             src_node = overlay.results["source"].node_id
             dst_node = overlay.results["target"].node_id
             res = index.search({"source": src_node}, target=dst_node)["source"]
             if not res.reaches(dst_node):
-                return None, ["target"]
-            return self._store_route(key, region, overlay, index, res), []
+                return RegionRetry(["target"])
+            return RegionOk(self._store_route(key, region, overlay, index, res))
 
         return self._solve_in_regions(
             ends,
@@ -709,7 +754,7 @@ class PlaygroundService:
             unreachable_result=lambda _ids: {
                 "status": "unreachable",
                 "friend_ids": ["target"],
-                "message": "從起點無法開車到達終點",
+                "message": "從起點無法到達終點",
             },
         )
 
@@ -799,78 +844,35 @@ class PlaygroundService:
             return SHOP_CACHE_MESSAGE
         return None
 
-    def _live_google_shops(
-        self,
-        region,
-        meeting: MeetingResult,
-        durations: dict[str, dict[int, float]],
-        categories: list[str],
-        objective: str,
-        *,
-        client_ip: str | None = None,
-    ) -> list[dict] | None:
-        """Query live OPERATIONAL places via Google Text Search (New) Pro and rank on OSM."""
-        if self.google_search is None:
-            return None
-        mlon, mlat = self.graph.node_lonlat(meeting.meeting_node)
-        hits = self.google_search.search(
-            categories, mlon, mlat, radius_m=3000.0, client_ip=client_ip
-        )
-        if not hits:
-            return None
-        lons = [h.lon for h in hits]
-        lats = [h.lat for h in hits]
-        pad = 0.012
-        g = self.graph
-        box_mask = (
-            region.node_mask
-            & (g.lon >= min(lons) - pad)
-            & (g.lon <= max(lons) + pad)
-            & (g.lat >= min(lats) - pad)
-            & (g.lat <= max(lats) + pad)
-        )
-        node_ids = g.node_id[box_mask]
-        if len(node_ids) == 0:
-            return None
-        frame = pd.DataFrame(
-            [
-                {
-                    "place_id": h.place_id,
-                    "google_place_id": h.google_place_id,
-                    "name": h.name,
-                    "category": h.category,
-                    "category_ids": h.category_id,
-                    "lon": h.lon,
-                    "lat": h.lat,
-                }
-                for h in hits
-            ]
-        )
-        snapped = snap_places_to_nodes(frame, node_ids, g.lon[box_mask], g.lat[box_mask])
-        ranked = rank_shops(
-            snapped,
-            None,
-            categories,
-            objective,
-            durations=durations,
-            source="google",
-        )
-        return ranked or None
-
     def _fair_shops(self, region, overlay, index: _RunIndex, meeting: MeetingResult,
                     friends: list[dict], categories: list[str], objective: str,
                     client_ip: str | None = None) -> list[dict]:
         """Top shops inside this region, with a road path for every friend."""
         durations = {f["friend_id"]: meeting.results[f["friend_id"]].dist for f in friends}
-        ranked = self._live_google_shops(
-            region, meeting, durations, categories, objective, client_ip=client_ip
+        center_lon, center_lat = self.graph.node_lonlat(meeting.meeting_node)
+        query = ShopQuery(
+            region=region,
+            graph=self.graph,
+            center_lon=center_lon,
+            center_lat=center_lat,
+            categories=categories,
+            client_ip=client_ip,
         )
-        if ranked is None:
-            places = self.places
-            lo_lon, lo_lat, hi_lon, hi_lat = (float(v) for v in region.bbox)
-            hits = places.sindex.query(shapely.box(lo_lon, lo_lat, hi_lon, hi_lat), predicate="intersects")
-            subset = places.iloc[hits] if len(hits) else places.iloc[0:0]
-            ranked = rank_shops(subset, None, categories, objective, durations=durations)
+        ranked: list[dict] = []
+        for shop_source in self._shop_sources:
+            candidates = shop_source.fetch(query)
+            if candidates is None or len(candidates.frame) == 0:
+                continue
+            ranked = rank_shops(
+                candidates.frame,
+                None,
+                categories,
+                objective,
+                durations=durations,
+                source=candidates.source,
+            )
+            if ranked:
+                break
         shops = []
         for row in ranked:
             where = locate(self.admin_areas, row["lon"], row["lat"])
@@ -953,8 +955,12 @@ class PlaygroundService:
                 dist_m = float(leg["distance_m"])
                 dur_s = float(leg["duration_s"])
             else:
-                dist_m = index.path_length_m(route.path_edge_ids)
-                dur_s = index.path_duration_s(route.path_edge_ids, str(f.get("mode") or "car"))
+                dist_m = float(route.distance_m)
+                dur_s = (
+                    float(route.duration_s)
+                    if route.duration_s is not None
+                    else index.path_duration_s(route.path_edge_ids, str(f.get("mode") or "car"))
+                )
             friend_out.append({
                 "friend_id": fid,
                 "name": f["name"],
@@ -1052,12 +1058,7 @@ class PlaygroundService:
     def _gzipped(self, run: _Run, name: str) -> bytes:
         # The raw bundle is only kept when a client asked for it uncompressed.
         build = self._build_roads_bundle if name == "roads.bin" else self._build_playback_bundle
-
-        def compress() -> bytes:
-            raw = run._cache.get(name) or build(run)
-            return gzip_bundle(raw)
-
-        return run.bundle(f"{name}.gz", compress)
+        return run.gzipped_bundle(name, lambda: build(run))
 
     def _prebuild(self, run: _Run) -> None:
         """Build both gzipped bundles now: the client asks for them right after solving."""
@@ -1077,7 +1078,7 @@ class PlaygroundService:
         return run.bundle("playback.bin", lambda: self._build_playback_bundle(run))
 
     def _build_playback_bundle(self, run: _Run) -> bytes:
-        return encode_playback_bundle(self._playback_arrays(run))
+        return encode_playback(self._playback_arrays(run))
 
     def _playback_arrays(self, run: _Run) -> list[dict]:
         # Under the run lock: colours change on rename, and traces are shared state.

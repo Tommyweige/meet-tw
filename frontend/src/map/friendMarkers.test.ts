@@ -306,4 +306,43 @@ describe("FriendMarkers staggered multi-touch pinch revert", () => {
 
     manager.destroy();
   });
+
+  it("skips spread() in sync() when only friend name changes", () => {
+    const fakeEl = document.createElement("div");
+    let lngLat = { lng: 121.5, lat: 25.04 };
+    let offset = { x: 0, y: 0 };
+    const marker = {
+      setLngLat(next: [number, number]) {
+        lngLat = { lng: next[0], lat: next[1] };
+        return marker;
+      },
+      getLngLat: () => lngLat,
+      getOffset: () => offset,
+      setOffset(next: [number, number]) {
+        offset = { x: next[0], y: next[1] };
+        return marker;
+      },
+      addTo: () => marker,
+      remove: () => marker,
+      getElement: () => fakeEl,
+      isDraggable: () => true,
+      setDraggable: () => marker,
+      on: () => marker,
+    };
+    markerMockState.factory = () => marker;
+    const project = vi.fn(() => ({ x: 100, y: 100 }));
+    const fakeMap = { project, unproject: () => lngLat };
+    const manager = new FriendMarkers(fakeMap as never, vi.fn());
+
+    manager.sync([{ id: "f1", slot: 0, name: "小明", color: "#00E5FF", lng: 121.5, lat: 25.04 }]);
+    expect(project).toHaveBeenCalledTimes(1);
+
+    manager.sync([{ id: "f1", slot: 0, name: "阿明", color: "#00E5FF", lng: 121.5, lat: 25.04 }]);
+    expect(project).toHaveBeenCalledTimes(1);
+
+    manager.sync([{ id: "f1", slot: 0, name: "阿明", color: "#00E5FF", lng: 121.51, lat: 25.04 }]);
+    expect(project).toHaveBeenCalledTimes(2);
+
+    manager.destroy();
+  });
 });

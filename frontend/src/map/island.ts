@@ -1,8 +1,9 @@
 /**
  * Taiwan main island, the only place a point can be selected.
- * The ring is the Natural Earth 10m Taiwan outline (public domain), largest
- * part only, extended out to 富貴角, 鵝鑾鼻, 國聖港 and 三貂角. Ocean, Penghu,
- * Kinmen, Matsu and the mainland are outside. Same ring as backend/app/coverage.py.
+ * The ring is derived from the OpenStreetMap Taiwan main-island township boundary
+ * union (largest polygon only, +~33m coastal pad for seawall/harbor roads,
+ * simplified to ~28m, 3,754 vertices). Ocean, Penghu, Kinmen, Matsu and the
+ * mainland are outside. Same ring as backend/app/coverage.py.
  * The map itself is not limited to this shape: zoom and pan are free.
  */
 import coast from "./taiwanMainIsland.json";

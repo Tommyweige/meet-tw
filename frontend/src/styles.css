@@ -1913,6 +1913,57 @@ button.outline.solve-cancel {
   background: transparent;
   box-shadow: none;
 }
+.shop-list__mrt {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.75rem;
+  font-weight: 400;
+  color: var(--muted);
+}
+.shop-list__mrt-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+.shop-list__share {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.shop-list__nav-link,
+.shop-list__info-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: var(--radius-md);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.shop-list__nav-link {
+  border: 1px solid var(--tint-fill);
+  background: var(--tint-fill);
+  color: var(--on-tint);
+}
+.shop-list__nav-link:hover {
+  background: var(--tint-fill-hover);
+  border-color: var(--tint-fill-hover);
+}
+.shop-list__info-link {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+}
+.shop-list__info-link:hover {
+  background: var(--field-hover);
+}
 .shop-list__share button {
   width: auto;
   display: inline-flex;
@@ -1925,14 +1976,58 @@ button.outline.solve-cancel {
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--surface);
+  color: var(--text);
   box-shadow: none;
   font-size: 0.8125rem;
   font-weight: 500;
+}
+.shop-list__share button:hover {
+  background: var(--field-hover);
 }
 .shop-list__share-status {
   font-size: 0.8125rem;
   color: var(--tint-text);
   font-weight: 500;
+}
+.mrt-quick-picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--glass-shadow);
+}
+.mrt-quick-picks__label {
+  width: 100%;
+  font-size: 0.75rem;
+  color: var(--muted);
+  line-height: 1.2;
+}
+.mrt-quick-picks__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 2px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--field);
+  color: var(--text);
+  font-size: 0.75rem;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.mrt-quick-picks__btn:hover {
+  background: var(--field-hover);
+}
+.mrt-quick-picks__dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
 }
 
 /* MapLibre controls, attribution and popups adapt to the active scheme. */

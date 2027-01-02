@@ -233,7 +233,7 @@ async function solve(req: SolveRequest): Promise<SolveResponse> {
     return {
       status: "unreachable",
       friend_ids: island.map((f) => f.friend_id),
-      message: `${island.map((f) => f.name).join("、")}所在位置無法開車到達其他人`,
+      message: `${island.map((f) => f.name).join("、")}所在位置無法到達其他人`,
     };
   }
 

@@ -311,11 +311,13 @@ export class FriendMarkers {
     for (const id of locked) this.lockedIds.add(id);
     const labels = avatarLabels(friends);
     const seen = new Set<string>();
+    let layoutChanged = false;
     for (const f of friends) {
       seen.add(f.id);
       const isLocked = locked.has(f.id);
       let marker = this.markers.get(f.id);
       if (!marker) {
+        layoutChanged = true;
         const el = markerElement();
         el.addEventListener("pointerenter", () => this.onHover?.(f.id));
         el.addEventListener("pointerleave", () => this.onHover?.(null));
@@ -402,7 +404,10 @@ export class FriendMarkers {
       if (!this.gesture.isDragging(f.id)) {
         this.gesture.setRestPosition(f.id, [f.lng, f.lat]);
         const cur = marker.getLngLat();
-        if (cur.lng !== f.lng || cur.lat !== f.lat) marker.setLngLat([f.lng, f.lat]);
+        if (cur.lng !== f.lng || cur.lat !== f.lat) {
+          marker.setLngLat([f.lng, f.lat]);
+          layoutChanged = true;
+        }
       }
       const warning = warnings[f.id];
       const isDestination = f.id === DESTINATION_ID;
@@ -457,6 +462,7 @@ export class FriendMarkers {
     }
     for (const [id, marker] of this.markers) {
       if (!seen.has(id)) {
+        layoutChanged = true;
         this.longPressBindings.get(id)?.dispose();
         this.longPressBindings.delete(id);
         marker.remove();
@@ -465,8 +471,12 @@ export class FriendMarkers {
         this.gesture.remove(id);
       }
     }
-    this.selfId = locked.size > 0 ? (friends.find((f) => !locked.has(f.id))?.id ?? null) : null;
-    if (!this.gesture.hasActiveDrags()) this.spread();
+    const nextSelfId = locked.size > 0 ? (friends.find((f) => !locked.has(f.id))?.id ?? null) : null;
+    if (nextSelfId !== this.selfId) {
+      this.selfId = nextSelfId;
+      layoutChanged = true;
+    }
+    if (layoutChanged && !this.gesture.hasActiveDrags()) this.spread();
   }
 
   private selfId: string | null = null;

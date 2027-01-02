@@ -3,6 +3,7 @@
 import asyncio
 
 from app.rooms import (
+    MAX_CONNECTIONS_PER_IP,
     MSG_BAD,
     MSG_CODE,
     MSG_FULL,
@@ -15,7 +16,8 @@ from app.rooms import (
     RoomHub,
     app,
     format_code,
-    password_matches,
+    password_hash_matches,
+    password_hex,
 )
 from fastapi.testclient import TestClient
 
@@ -46,11 +48,12 @@ def test_format_code_is_four_digits():
 
 
 def test_blank_password_is_open_and_a_set_password_must_match():
-    assert password_matches("", "")
-    assert password_matches("", "anything")
-    assert password_matches("secret", "secret")
-    assert not password_matches("secret", "secret ")
-    assert not password_matches("secret", "")
+    assert password_hash_matches("", "")
+    assert password_hash_matches("", "anything")
+    hashed = password_hex("secret")
+    assert password_hash_matches(hashed, "secret")
+    assert not password_hash_matches(hashed, "secret ")
+    assert not password_hash_matches(hashed, "")
 
 
 def test_create_returns_a_four_digit_code_and_one_friend():
@@ -572,3 +575,95 @@ def test_websocket_rejects_disallowed_origin():
         client.websocket_connect("/rooms/ws", headers={"origin": "https://evil.example"}),
     ):
         pass
+
+
+def test_create_and_join_reject_off_island_and_partial_coordinates():
+    hub = RoomHub()
+    host = FakeWS()
+    run(hub.handle(host, {"op": "create", "name": "小明", "lng": 100.0, "lat": 25.0}))
+    assert host.sent[-1] == {"op": "error", "message": MSG_OFF_ISLAND}
+    run(hub.handle(host, {"op": "create", "name": "小明", "lat": 25.0}))
+    assert host.sent[-1] == {"op": "error", "message": MSG_OFF_ISLAND}
+
+    opened = _create(hub, host)
+    guest = FakeWS()
+    run(hub.handle(guest, {"op": "join", "code": opened["code"], "name": "小華", "lng": 100.0, "lat": 25.0}))
+    assert guest.sent[-1] == {"op": "error", "message": MSG_OFF_ISLAND}
+    run(hub.handle(guest, {"op": "join", "code": opened["code"], "name": "小華", "lat": 25.0}))
+    assert guest.sent[-1] == {"op": "error", "message": MSG_OFF_ISLAND}
+    assert len(hub.rooms[opened["code"]].members) == 1
+
+
+def test_restore_rejects_invalid_resume_tokens_and_off_island_coordinates():
+    hub = RoomHub()
+    hub.restore(
+        {
+            "version": 1,
+            "rooms": [
+                {
+                    "code": "1234",
+                    "password_hash": "",
+                    "idle_s": 0,
+                    "members": [
+                        {
+                            "id": "bad_resume_type",
+                            "slot": 0,
+                            "name": "A",
+                            "lng": 121.5,
+                            "lat": 25.0,
+                            "placed": True,
+                            "resume": 123456,
+                            "away_s": 0,
+                        },
+                        {
+                            "id": "bad_resume_len",
+                            "slot": 1,
+                            "name": "B",
+                            "lng": 121.5,
+                            "lat": 25.0,
+                            "placed": True,
+                            "resume": "x" * 65,
+                            "away_s": 0,
+                        },
+                        {
+                            "id": "off_island",
+                            "slot": 2,
+                            "name": "C",
+                            "lng": 100.0,
+                            "lat": 25.0,
+                            "placed": True,
+                            "resume": "valid-resume-token-0123",
+                            "away_s": 0,
+                        },
+                        {
+                            "id": "good",
+                            "slot": 3,
+                            "name": "D",
+                            "lng": 121.5,
+                            "lat": 25.0,
+                            "placed": True,
+                            "resume": "valid-resume-token-good",
+                            "away_s": 0,
+                        },
+                    ],
+                }
+            ],
+        }
+    )
+    assert list(hub.rooms["1234"].members) == ["good"]
+
+
+def test_open_and_close_connection_enforce_per_ip_limit():
+    hub = RoomHub()
+    sockets = [FakeWS() for _ in range(MAX_CONNECTIONS_PER_IP)]
+    for ws in sockets:
+        assert hub.open_connection("203.0.113.1", ws) is True
+    extra = FakeWS()
+    assert hub.open_connection("203.0.113.1", extra) is False
+
+    hub.close_connection(sockets[0])
+    # Closing twice is a safe no-op and must not free another socket's slot.
+    hub.close_connection(sockets[0])
+    assert hub.open_connection("203.0.113.1", extra) is True
+    another = FakeWS()
+    assert hub.open_connection("203.0.113.1", another) is False

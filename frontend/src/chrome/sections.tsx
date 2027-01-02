@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Copy, LocateFixed, Search, TriangleAlert, Users, X } from "lucide-react";
+import { classifyFunnelMode, trackFunnelEvent } from "../api/metrics";
 import FriendStats from "../components/FriendStats";
 import FriendList, { RowWarning } from "../components/FriendList";
 import { APP_VERSION, CHANGELOG } from "../changelog";
@@ -17,7 +18,7 @@ import {
   roomInviteCopyText,
 } from "../rooms/roomLink";
 import ResultPanel, { MeetingDetails, ResultNotes } from "../components/ResultPanel";
-import { hasRealDuration, hasScooterFriend } from "../components/resultView";
+import { hasScooterFriend } from "../components/resultView";
 import ShopList from "../components/ShopList";
 import SolveControls, { OBJECTIVE_LABEL, ShopCategories } from "../components/SolveControls";
 import { SHOP_CATEGORIES, type ShopCategoryId } from "../components/shopCategories";
@@ -134,7 +135,7 @@ export function StatusRail({ model, className = "status-rail" }: { model: Chrome
  */
 export function SearchBlock({ model, status = true }: { model: ChromeModel; status?: boolean }) {
   const { view, search, room } = model;
-  const gpsOnly = room.panel.selfId !== null && room.panel.locationMode === "gps";
+  const gpsOnly = isInRoom(room) && room.panel.locationMode === "gps";
   return (
     <div className="chrome-search">
       <Search className="chrome-search__glyph" size={20} strokeWidth={2} aria-hidden />
@@ -160,7 +161,7 @@ function selfFriend(model: ChromeModel) {
 /** What to do next when there is nothing to compute yet. Null once the main button can run. */
 function nextStep(model: ChromeModel): string | null {
   const { friends, solve, room } = model;
-  const inRoom = room.panel.selfId !== null;
+  const inRoom = isInRoom(room);
   const gpsOnly = inRoom && room.panel.locationMode === "gps";
   if (!solve.isFixed && selfFriend(model)?.placed === false) {
     return gpsOnly
@@ -340,7 +341,7 @@ function RoomBadge({ model }: { model: ChromeModel }) {
 /** Room friends who have not set a spot yet: the solve leaves them out, so say so. */
 function unplacedNote(model: ChromeModel): string | null {
   const { solve, room, friends } = model;
-  if (solve.isFixed || room.panel.selfId === null) return null;
+  if (solve.isFixed || !isInRoom(room)) return null;
   const waiting = friends.list.filter((friend) => !friendPlaced(friend) && friend.id !== room.panel.selfId);
   if (waiting.length === 0) return null;
   const names = waiting.map((friend) => friend.name || "朋友").join("、");
@@ -383,12 +384,60 @@ function RoomLeadAlerts({ model }: { model: ChromeModel }) {
     <>
       <RoomExpiredCallout model={model} />
       {isInRoom(room) && <RoomBadge model={model} />}
-      {solve.isFixed && room.panel.selfId !== null && (
+      {solve.isFixed && isInRoom(room) && (
         <p className="hint">房間的朋友在「找集合點」，這裡的出發的人只有你看得到。</p>
       )}
       {waitingNote && <p className="hint room-waiting">{waitingNote}</p>}
       {!solve.isFixed && <RenamePrompt model={model} />}
     </>
+  );
+}
+
+export interface EditLead {
+  step: string | null;
+  ready: string | null;
+  canUseLocation: boolean;
+  showRoomAction: boolean;
+}
+
+/** Shared next-step, ready-line, and quick-action flags for phone and desktop edit leads. */
+export function deriveEditLead(model: ChromeModel): EditLead {
+  const { view, friends, solve, result, room } = model;
+  const selfUnplaced = !solve.isFixed && selfFriend(model)?.placed === false;
+  const step =
+    view.panel === "result" || result.run || friends.summaryLine || room.panel.roomExpired || room.panel.linkError
+      ? null
+      : nextStep(model);
+  const ready =
+    view.panel === "edit" && !result.run && !friends.summaryLine && !step && !solve.solving && !solve.error
+      ? readyLine(model)
+      : null;
+  const inRoom = isInRoom(room);
+  const emptyMeeting = !solve.isFixed && friends.list.length === 0;
+  const canUseLocation =
+    emptyMeeting || selfUnplaced || (solve.isFixed && friends.destination !== null && friends.list.length === 0);
+  const showRoomAction = emptyMeeting && !inRoom;
+  return { step, ready, canUseLocation, showRoomAction };
+}
+
+function EditLeadActions({ model, lead }: { model: ChromeModel; lead: EditLead }) {
+  const { search, room } = model;
+  if (!lead.canUseLocation && !lead.showRoomAction) return null;
+  return (
+    <div className="sheet-lead__actions">
+      {lead.canUseLocation && (
+        <button type="button" className="bordered sheet-lead__pill" onClick={search.onUseMyLocation}>
+          <LocateFixed size={16} aria-hidden />
+          用我的位置
+        </button>
+      )}
+      {lead.showRoomAction && (
+        <button type="button" className="outline sheet-lead__pill" onClick={room.onOpenPanel}>
+          <Users size={16} aria-hidden />
+          加入或開房間
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -400,21 +449,8 @@ function RoomLeadAlerts({ model }: { model: ChromeModel }) {
 export function PhoneTopNotices({ model }: { model: ChromeModel }) {
   const root = useRef<HTMLDivElement>(null);
   useScrollTopOnAlert(model, root);
-  const { view, search, friends, solve, result, room } = model;
-
-  const selfUnplaced = !solve.isFixed && selfFriend(model)?.placed === false;
-  const step =
-    view.panel === "result" || result.run || friends.summaryLine || room.panel.roomExpired || room.panel.linkError
-      ? null
-      : nextStep(model);
-  const ready =
-    view.panel === "edit" && !result.run && !friends.summaryLine && !step && !solve.solving && !solve.error
-      ? readyLine(model)
-      : null;
-  const inRoom = room.panel.selfId !== null;
-  const emptyMeeting = !solve.isFixed && friends.list.length === 0;
-  const canUseLocation =
-    emptyMeeting || selfUnplaced || (solve.isFixed && friends.destination !== null && friends.list.length === 0);
+  const { view, friends, solve, result } = model;
+  const lead = deriveEditLead(model);
 
   const showCollapsedPeek =
     view.panel === "result" && view.sheetSize === "collapsed" && hasReadyResult(result);
@@ -437,26 +473,11 @@ export function PhoneTopNotices({ model }: { model: ChromeModel }) {
       <SolveWait model={model} />
       <StaleBar model={model} />
       {friends.summaryLine && <PlacementWarning model={model} text={friends.summaryLine} />}
-      {ready && <p className="sheet-lead__text sheet-lead__ready">{ready}</p>}
-      {step && !(solve.error || solve.waitMessage) && (
+      {lead.ready && <p className="sheet-lead__text sheet-lead__ready">{lead.ready}</p>}
+      {lead.step && !(solve.error || solve.waitMessage) && (
         <>
-          <p className="sheet-lead__text">{step}</p>
-          {(canUseLocation || (emptyMeeting && !inRoom)) && (
-            <div className="sheet-lead__actions">
-              {canUseLocation && (
-                <button type="button" className="bordered sheet-lead__pill" onClick={search.onUseMyLocation}>
-                  <LocateFixed size={16} aria-hidden />
-                  用我的位置
-                </button>
-              )}
-              {emptyMeeting && !inRoom && (
-                <button type="button" className="outline sheet-lead__pill" onClick={room.onOpenPanel}>
-                  <Users size={16} aria-hidden />
-                  加入或開房間
-                </button>
-              )}
-            </div>
-          )}
+          <p className="sheet-lead__text">{lead.step}</p>
+          <EditLeadActions model={model} lead={lead} />
         </>
       )}
       {peekParts && (
@@ -625,14 +646,8 @@ function UndoToast({ model }: { model: ChromeModel }) {
 function DesktopEditLead({ model }: { model: ChromeModel }) {
   const root = useRef<HTMLDivElement>(null);
   useScrollTopOnAlert(model, root);
-  const { view, search, friends, solve, result, room } = model;
-  const selfUnplaced = !solve.isFixed && selfFriend(model)?.placed === false;
-  const step =
-    result.run || friends.summaryLine || room.panel.roomExpired || room.panel.linkError ? null : nextStep(model);
-  const inRoom = room.panel.selfId !== null;
-  const emptyMeeting = !solve.isFixed && friends.list.length === 0;
-  const canUseLocation =
-    emptyMeeting || selfUnplaced || (solve.isFixed && friends.destination !== null && friends.list.length === 0);
+  const { view, friends } = model;
+  const lead = deriveEditLead(model);
 
   return (
     <div className="sheet-lead" ref={root}>
@@ -642,28 +657,13 @@ function DesktopEditLead({ model }: { model: ChromeModel }) {
           {friends.notice}
         </p>
       )}
-      {step && (
+      {lead.step && (
         <div className="edit-hero-empty">
           <p className="sheet-lead__text">
-            {emptyMeeting && !inRoom ? "放上大家的位置，沿台灣實際道路算出折衷的集合點與附近店家。" : step}
+            {lead.showRoomAction ? "放上大家的位置，沿台灣實際道路算出折衷的集合點與附近店家。" : lead.step}
           </p>
-          {(canUseLocation || (emptyMeeting && !inRoom)) && (
-            <div className="sheet-lead__actions">
-              {canUseLocation && (
-                <button type="button" className="bordered sheet-lead__pill" onClick={search.onUseMyLocation}>
-                  <LocateFixed size={16} aria-hidden />
-                  用我的位置
-                </button>
-              )}
-              {emptyMeeting && !inRoom && (
-                <button type="button" className="outline sheet-lead__pill" onClick={room.onOpenPanel}>
-                  <Users size={16} aria-hidden />
-                  加入或開房間
-                </button>
-              )}
-            </div>
-          )}
-          {emptyMeeting && !inRoom && (
+          <EditLeadActions model={model} lead={lead} />
+          {lead.showRoomAction && (
             <p className="sheet-lead__privacy">
               免登入・不長期留存定位紀錄・離線自動清除・房間 12 小時過期。
               {view.onOpenOnboarding && (
@@ -684,7 +684,7 @@ function DesktopEditLead({ model }: { model: ChromeModel }) {
 
 export function EditView({ model, phone = false }: { model: ChromeModel; phone?: boolean }) {
   const { view, search, friends, solve, result, room } = model;
-  const inRoom = room.panel.selfId !== null;
+  const inRoom = isInRoom(room);
   const canShowResult = hasReadyResult(result) && !result.stale;
   const showHeaderLocate = !inRoom && friends.list.length > 0 && (!solve.isFixed || friends.destination !== null);
   const destWarning = friends.warnings[DESTINATION_ID];
@@ -799,7 +799,7 @@ export function EditView({ model, phone = false }: { model: ChromeModel; phone?:
               onChangeMode={friends.onChangeMode}
               warnings={friends.warnings}
               ownFriendId={room.panel.selfId}
-              gpsOnly={room.panel.selfId !== null && room.panel.locationMode === "gps"}
+              gpsOnly={inRoom && room.panel.locationMode === "gps"}
               emptyHint={phone ? "" : "點地圖或上方搜尋新增第一位朋友"}
               onOpenMenu={friends.onOpenMenu}
             />
@@ -833,7 +833,7 @@ export function EditView({ model, phone = false }: { model: ChromeModel; phone?:
           <p className="error" role="alert">
             {solve.error}
           </p>
-          {!solve.isFixed && solve.categories.length > 0 && solve.error.includes("這幾類沒有") && (
+          {!solve.isFixed && solve.categories.length > 0 && solve.isNoShop && (
             <button
               type="button"
               className="link status-rail--error__action"
@@ -969,7 +969,18 @@ function ResultNearbySection({ model }: { model: ChromeModel }) {
             selectedId={result.selectedShopId}
             objective={solve.objective}
             friendColors={Object.fromEntries(result.shown.friends.map((f) => [f.friend_id, f.color]))}
-            onSelect={result.onSelectShop}
+            avoidHighways={hasScooterFriend(result.shown)}
+            metroRoutes={result.metroRoutes}
+            funnelMode={classifyFunnelMode(result.shown.friends.map((f) => f.mode))}
+            inRoom={isInRoom(model.room)}
+            onSelect={(placeId) => {
+              trackFunnelEvent({
+                event: "shop_select",
+                mode: classifyFunnelMode(result.shown!.friends.map((f) => f.mode)),
+                room: isInRoom(model.room),
+              });
+              result.onSelectShop(placeId);
+            }}
           />
         </div>
       )}
@@ -1014,6 +1025,8 @@ export function ResultView({ model, phone = false }: { model: ChromeModel; phone
             result={result.shown}
             title={solve.isFixed ? "目的地" : "集合點"}
             objective={solve.isFixed ? undefined : solve.objective}
+            onObjective={solve.isFixed ? undefined : solve.onObjective}
+            solving={solve.solving}
             compareText={solve.isFixed ? null : result.compareText}
             ownFriendId={solve.isFixed ? null : room.panel.selfId}
             highlightedFriendId={friends.highlightedId ?? null}
@@ -1091,11 +1104,9 @@ export function Footnote({ model }: { model: ChromeModel }) {
       )}
       <p className="chrome-meta-footer" title={isLoadedSummary ? view.graphText : undefined}>
         {isLoadedSummary
-          ? result.shown && hasRealDuration(result.shown)
-            ? "時間依道路等級均速粗估，未含即時路況"
-            : result.shown && hasScooterFriend(result.shown)
-              ? "時間依道路等級均速粗估（含汽車／機車），未含即時路況"
-              : "時間依道路等級均速粗估，未含即時路況"
+          ? result.shown && hasScooterFriend(result.shown)
+            ? "時間依道路等級均速粗估（含汽車／機車），未含即時路況"
+            : "時間依道路等級均速粗估，未含即時路況"
           : view.graphText}
       </p>
       <p className="chrome-meta-author">

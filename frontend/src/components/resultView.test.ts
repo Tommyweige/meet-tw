@@ -9,6 +9,7 @@ import {
   rankFriends,
   snapNote,
   sortLegsByTravelTime,
+  totalDurationSeconds,
   travelImbalanceHint,
 } from "./resultView";
 
@@ -299,5 +300,35 @@ describe("sortLegsByTravelTime", () => {
       { id: "near", distance_m: 1_000, duration_s: undefined },
     ];
     expect(sortLegsByTravelTime(partialDurs).map((l) => l.id)).toEqual(["near", "far"]);
+  });
+});
+
+describe("totalDurationSeconds", () => {
+  it("prefers finite total_duration_s, else sums when all friends have finite durations, else null", () => {
+    const withTotal = solve([
+      { ...friend({ friend_id: "a", name: "A", color: "#0", distance_m: 1000, snap_distance_m: 0 }), duration_s: 300 },
+      { ...friend({ friend_id: "b", name: "B", color: "#1", distance_m: 2000, snap_distance_m: 0 }), duration_s: 600 },
+    ]);
+    withTotal.total_duration_s = 960;
+    expect(totalDurationSeconds(withTotal)).toBe(960);
+
+    const summed = solve([
+      { ...friend({ friend_id: "a", name: "A", color: "#0", distance_m: 1000, snap_distance_m: 0 }), duration_s: 300 },
+      { ...friend({ friend_id: "b", name: "B", color: "#1", distance_m: 2000, snap_distance_m: 0 }), duration_s: 600 },
+    ]);
+    summed.total_duration_s = null;
+    expect(totalDurationSeconds(summed)).toBe(900);
+
+    const partial = solve([
+      { ...friend({ friend_id: "a", name: "A", color: "#0", distance_m: 1000, snap_distance_m: 0 }), duration_s: 300 },
+      friend({ friend_id: "b", name: "B", color: "#1", distance_m: 2000, snap_distance_m: 0 }),
+    ]);
+    expect(totalDurationSeconds(partial)).toBeNull();
+
+    const none = solve([
+      friend({ friend_id: "a", name: "A", color: "#0", distance_m: 1000, snap_distance_m: 0 }),
+      friend({ friend_id: "b", name: "B", color: "#1", distance_m: 2000, snap_distance_m: 0 }),
+    ]);
+    expect(totalDurationSeconds(none)).toBeNull();
   });
 });

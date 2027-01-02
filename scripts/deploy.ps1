@@ -22,51 +22,107 @@ if (-not $SkipBuild) {
   Pop-Location
 }
 
-if (-not (Test-Path (Join-Path $DistDir "index.html"))) {
+$HasFrontendDist = Test-Path (Join-Path $DistDir "index.html")
+if (-not $HasFrontendDist -and -not $DryRun) {
   throw "Missing $DistDir\index.html. Run without -SkipBuild first."
 }
 
 $TarPath = Join-Path $TempDir "dist.tar.gz"
-if (Test-Path $TarPath) { Remove-Item $TarPath -Force }
-tar -czf $TarPath -C $DistDir .
-if ($LASTEXITCODE -ne 0) { throw "Failed to archive frontend/dist." }
+if ($HasFrontendDist) {
+  if (Test-Path $TarPath) { Remove-Item $TarPath -Force }
+  tar -czf $TarPath -C $DistDir .
+  if ($LASTEXITCODE -ne 0) { throw "Failed to archive frontend/dist." }
+}
 
-$BackendFiles = @()
+$BackendRelPaths = @()
+$BackendTarPath = $null
 if ($WithBackend) {
-  $BackendFiles = @(
-    @{ Local = (Join-Path $RepoRoot "backend\app\main.py"); Remote = "/srv/trn/app/backend/app/main.py" },
-    @{ Local = (Join-Path $RepoRoot "backend\app\ratelimit.py"); Remote = "/srv/trn/app/backend/app/ratelimit.py" },
-    @{ Local = (Join-Path $RepoRoot "backend\app\service.py"); Remote = "/srv/trn/app/backend/app/service.py" },
-    @{ Local = (Join-Path $RepoRoot "backend\app\rooms.py"); Remote = "/srv/trn/app/backend/app/rooms.py" },
-    @{ Local = (Join-Path $RepoRoot "backend\app\places\rank.py"); Remote = "/srv/trn/app/backend/app/places/rank.py" },
-    @{ Local = (Join-Path $RepoRoot "backend\app\places\google_place_id.py"); Remote = "/srv/trn/app/backend/app/places/google_place_id.py" },
-    @{ Local = (Join-Path $RepoRoot "backend\app\places\google_text_search.py"); Remote = "/srv/trn/app/backend/app/places/google_text_search.py" }
+  $BackendAppDir = Join-Path $RepoRoot "backend\app"
+  if (-not (Test-Path $BackendAppDir)) {
+    throw "Missing backend app directory: $BackendAppDir"
+  }
+  $BackendAppDirFull = (Resolve-Path $BackendAppDir).Path.TrimEnd('\', '/')
+  $BackendRelPaths = @(
+    Get-ChildItem -Path $BackendAppDirFull -Recurse -File |
+      Where-Object {
+        $rel = $_.FullName.Substring($BackendAppDirFull.Length).TrimStart('\', '/')
+        $segments = $rel -split '[\\/]'
+        $name = $_.Name
+        (-not ($segments -contains '__pycache__')) -and
+          ($name -notlike '*.pyc') -and
+          ($name -notlike '*.pyo') -and
+          ($name -notlike '*.sqlite*') -and
+          ($name -ne '.env') -and
+          ($name -notlike '.env.*') -and
+          ($name -notlike '*.log') -and
+          ($name -notlike '*.db') -and
+          ($name -notlike '*.pem') -and
+          ($name -notlike '*.key')
+      } |
+      ForEach-Object {
+        ($_.FullName.Substring($BackendAppDirFull.Length).TrimStart('\', '/')) -replace '\\', '/'
+      } |
+      Sort-Object
   )
+  if ($BackendRelPaths.Count -eq 0) {
+    throw "No runtime files discovered under $BackendAppDirFull."
+  }
+
+  $BackendStageDir = Join-Path $TempDir "backend_app_stage"
+  $BackendTarPath = Join-Path $TempDir "backend_app.tar.gz"
+  if (Test-Path $BackendStageDir) { Remove-Item $BackendStageDir -Recurse -Force }
+  if (Test-Path $BackendTarPath) { Remove-Item $BackendTarPath -Force }
+  New-Item -ItemType Directory -Force -Path $BackendStageDir | Out-Null
+  try {
+    foreach ($rel in $BackendRelPaths) {
+      $src = Join-Path $BackendAppDirFull ($rel -replace '/', '\')
+      $dst = Join-Path $BackendStageDir ($rel -replace '/', '\')
+      $dstParent = Split-Path -Parent $dst
+      if (-not (Test-Path $dstParent)) {
+        New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
+      }
+      Copy-Item -LiteralPath $src -Destination $dst -Force
+    }
+    tar -czf $BackendTarPath -C $BackendStageDir .
+    if ($LASTEXITCODE -ne 0) { throw "Failed to archive backend/app." }
+  } finally {
+    if (Test-Path $BackendStageDir) { Remove-Item $BackendStageDir -Recurse -Force }
+  }
 }
 
 if ($DryRun) {
-  Write-Host "DRY RUN: would upload $TarPath -> /srv/trn/www/"
+  if ($HasFrontendDist) {
+    Write-Host "DRY RUN: would upload $TarPath -> /srv/trn/www/"
+  } else {
+    Write-Host "DRY RUN: frontend/dist/index.html missing (skipping frontend archive; run without -SkipBuild before a real deploy)"
+  }
   if ($WithBackend) {
-    foreach ($f in $BackendFiles) { Write-Host "DRY RUN: would upload $($f.Local) -> $($f.Remote)" }
+    Write-Host "DRY RUN: would upload $BackendTarPath ($($BackendRelPaths.Count) files) -> /srv/trn/app/backend/app/"
+    foreach ($rel in $BackendRelPaths) {
+      Write-Host "DRY RUN: backend/app/$rel -> /srv/trn/app/backend/app/$rel"
+    }
   }
   exit 0
 }
 
 $RemoteScript = @"
 set -euo pipefail
+trap 'sudo rm -rf /tmp/deploy_be /tmp/backend_app.tar.gz /tmp/deploy_www /tmp/dist.tar.gz /tmp/deploy.sh' EXIT
 "@
 
 $ScpArgs = @("-q", $TarPath)
 if ($WithBackend) {
-  $i = 0
-  foreach ($f in $BackendFiles) {
-    $stageName = "deploy_be_${i}_$(Split-Path -Leaf $f.Local)"
-    $copyPath = Join-Path $TempDir $stageName
-    Copy-Item $f.Local $copyPath -Force
-    $ScpArgs += $copyPath
-    $RemoteScript += "`nsudo install -o trn -g trn -m 644 /tmp/$stageName $($f.Remote)`nrm -f /tmp/$stageName"
-    $i++
-  }
+  $ScpArgs += $BackendTarPath
+  $RemoteScript += @"
+
+sudo rm -rf /tmp/deploy_be && mkdir -p /tmp/deploy_be
+tar -xzf /tmp/backend_app.tar.gz -C /tmp/deploy_be
+sudo chown -R trn:trn /tmp/deploy_be
+sudo find /tmp/deploy_be -type d -exec chmod 755 {} +
+sudo find /tmp/deploy_be -type f -exec chmod 644 {} +
+sudo rsync -a --delete --exclude='__pycache__/' --exclude='*.[Pp][Yy][Cc]' --exclude='*.[Pp][Yy][Oo]' --exclude='*.[Ss][Qq][Ll][Ii][Tt][Ee]*' --exclude='.env' --exclude='.env.*' --exclude='*.log' --exclude='*.db' --exclude='*.pem' --exclude='*.key' /tmp/deploy_be/ /srv/trn/app/backend/app/
+sudo rm -rf /tmp/deploy_be /tmp/backend_app.tar.gz
+"@
 }
 
 $RemoteScript += @"

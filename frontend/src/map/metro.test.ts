@@ -7,7 +7,11 @@ import {
   metroStationGeoJSON,
   metroStationLayerSpec,
   METRO_LAYER_ID,
+  METRO_LINE_OPACITY_ACTIVE,
+  METRO_LINE_OPACITY_IDLE,
   METRO_STATION_LAYER_ID,
+  METRO_STATION_OPACITY_ACTIVE,
+  METRO_STATION_OPACITY_IDLE,
 } from "./metro";
 
 const wenhu: MetroRoute = {
@@ -69,6 +73,8 @@ describe("metroLayerSpec", () => {
     expect(spec.paint["line-dasharray"]).toEqual([2.5, 1.5]);
     expect(spec.paint["line-width"]).toEqual(["interpolate", ["linear"], ["zoom"], 7, 1, 11, 1.6, 14, 2.4, 16, 3.0]);
     expect(spec.paint["line-opacity"]).toBe(0.5);
+    expect(METRO_LINE_OPACITY_IDLE).toBe(0.5);
+    expect(METRO_LINE_OPACITY_ACTIVE).toBe(0.3);
     expect(metroLayerSpec("visible").layout.visibility).toBe("visible");
     expect(metroLayerSpec("visible", true).paint["line-opacity"]).toBe(0.3);
   });
@@ -99,6 +105,8 @@ describe("metro station names", () => {
     expect(hidden.layout.visibility).toBe("none");
     expect(hidden.layout["text-field"]).toEqual(["get", "name"]);
     expect(hidden.paint["text-opacity"]).toBe(0.95);
+    expect(METRO_STATION_OPACITY_IDLE).toBe(0.95);
+    expect(METRO_STATION_OPACITY_ACTIVE).toBe(0.78);
     expect(metroStationLayerSpec("visible").layout.visibility).toBe("visible");
     expect(metroStationLayerSpec("visible", "dark", true).paint["text-opacity"]).toBe(0.78);
   });

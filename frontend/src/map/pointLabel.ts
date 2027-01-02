@@ -1,5 +1,9 @@
 import { formatLocation } from "../components/format";
-import { googleMapsPlaceUrl } from "../components/nearbyPlaces";
+import {
+  googleMapsDirectionsUrl,
+  googleMapsPlaceUrl,
+  type GoogleMapsDirectionsOptions,
+} from "../components/nearbyPlaces";
 
 export interface SelectedPoint {
   lat: number;
@@ -14,10 +18,14 @@ export interface SelectedPoint {
   googlePlaceId?: string | null;
 }
 
-/** 縣市, 區, and the road name. Named places open Google Maps directly; road points fall back to coordinates. */
-export function selectedPointLabel(point: SelectedPoint): {
+/** 縣市, 區, and the road name. `href` opens store info (`/maps/search/`); `directionsHref` starts navigation (`/maps/dir/`). */
+export function selectedPointLabel(
+  point: SelectedPoint,
+  options?: GoogleMapsDirectionsOptions,
+): {
   text: string;
   href: string;
+  directionsHref: string;
   lon: number;
   lat: number;
 } {
@@ -28,6 +36,7 @@ export function selectedPointLabel(point: SelectedPoint): {
   return {
     text: name ? `${name} ${place}` : place,
     href: googleMapsPlaceUrl(point),
+    directionsHref: googleMapsDirectionsUrl(point, options),
     lon: point.lon,
     lat: point.lat,
   };
